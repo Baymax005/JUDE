@@ -400,5 +400,21 @@
         ]
       }
     }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "close_browser_tab",
+      "description": "Stage closing a specific or active tab in Chrome/Edge/Firefox for confirmation.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "query": {
+            "type": "string",
+            "description": "Optional tab title keyword (e.g. 'Wikipedia'); omit or leave empty for the active tab."
+          }
+        }
+      }
+    }
   }
 ]

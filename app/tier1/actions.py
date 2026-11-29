@@ -195,6 +195,7 @@ _NON_APP_SKIP_WORDS = {
 
 _TERMINAL_PROCESSES = {"windowsterminal.exe", "cmd.exe", "powershell.exe", "pwsh.exe", "conhost.exe"}
 _TERMINAL_CLASSES = {"CASCADIA_HOSTING_WINDOW_CLASS", "ConsoleWindowClass"}
+_BROWSER_PROCESSES = {"chrome.exe", "msedge.exe", "brave.exe", "firefox.exe"}
 
 
 class _MOUSEINPUT(ctypes.Structure):
@@ -817,6 +818,33 @@ def find_open_terminal_window(target_hwnd: int | None = None) -> dict | None:
     return None
 
 
+def _focus_hwnd_force(hwnd: int) -> None:
+    """Restore and bring a target HWND to the foreground across Windows focus-lock boundaries."""
+    if win32gui.IsIconic(hwnd):
+        win32gui.ShowWindow(hwnd, win32con.SW_RESTORE)
+    user32 = ctypes.windll.user32
+    kernel32 = ctypes.windll.kernel32
+    fg_hwnd = win32gui.GetForegroundWindow()
+    cur_tid = int(kernel32.GetCurrentThreadId())
+    fg_tid = int(win32process.GetWindowThreadProcessId(fg_hwnd)[0]) if fg_hwnd else 0
+    tgt_tid = int(win32process.GetWindowThreadProcessId(hwnd)[0])
+
+    attached_fg = False
+    attached_tgt = False
+    try:
+        if fg_tid and fg_tid != cur_tid:
+            attached_fg = bool(user32.AttachThreadInput(cur_tid, fg_tid, True))
+        if tgt_tid and tgt_tid != cur_tid:
+            attached_tgt = bool(user32.AttachThreadInput(cur_tid, tgt_tid, True))
+        win32gui.BringWindowToTop(hwnd)
+        win32gui.SetForegroundWindow(hwnd)
+    finally:
+        if attached_tgt:
+            user32.AttachThreadInput(cur_tid, tgt_tid, False)
+        if attached_fg:
+            user32.AttachThreadInput(cur_tid, fg_tid, False)
+
+
 def type_into_terminal_window(hwnd: int, command: str) -> tuple[bool, str]:
     """Focus an open terminal window and send Unicode keystrokes + Enter via Win32 SendInput."""
     cmd = " ".join((command or "").strip().splitlines()).strip()
@@ -827,29 +855,8 @@ def type_into_terminal_window(hwnd: int, command: str) -> tuple[bool, str]:
 
     title = win32gui.GetWindowText(hwnd).strip() or "Command Prompt"
     try:
-        if win32gui.IsIconic(hwnd):
-            win32gui.ShowWindow(hwnd, win32con.SW_RESTORE)
+        _focus_hwnd_force(hwnd)
         user32 = ctypes.windll.user32
-        kernel32 = ctypes.windll.kernel32
-        fg_hwnd = win32gui.GetForegroundWindow()
-        cur_tid = int(kernel32.GetCurrentThreadId())
-        fg_tid = int(win32process.GetWindowThreadProcessId(fg_hwnd)[0]) if fg_hwnd else 0
-        tgt_tid = int(win32process.GetWindowThreadProcessId(hwnd)[0])
-
-        attached_fg = False
-        attached_tgt = False
-        try:
-            if fg_tid and fg_tid != cur_tid:
-                attached_fg = bool(user32.AttachThreadInput(cur_tid, fg_tid, True))
-            if tgt_tid and tgt_tid != cur_tid:
-                attached_tgt = bool(user32.AttachThreadInput(cur_tid, tgt_tid, True))
-            win32gui.BringWindowToTop(hwnd)
-            win32gui.SetForegroundWindow(hwnd)
-        finally:
-            if attached_tgt:
-                user32.AttachThreadInput(cur_tid, tgt_tid, False)
-            if attached_fg:
-                user32.AttachThreadInput(cur_tid, fg_tid, False)
 
         time.sleep(0.15)
         INPUT_KEYBOARD = 1
@@ -878,6 +885,166 @@ def type_into_terminal_window(hwnd: int, command: str) -> tuple[bool, str]:
         return True, f"Typed and executed `{cmd}` in `{title}`."
     except Exception as exc:
         return False, f"Could not type command into `{title}`: {exc}"
+
+
+def list_browser_tabs(hwnd: int) -> list[str]:
+    """Enumerate visible TabItemControl titles inside an open browser window via UIA."""
+    if not hwnd or not win32gui.IsWindow(hwnd):
+        return []
+    try:
+        import uiautomation as auto
+
+        tabs: list[str] = []
+        seen: set[str] = set()
+        with auto.UIAutomationInitializerInThread():
+            root = auto.ControlFromHandle(hwnd)
+            queue: list[tuple[auto.Control, int]] = [(root, 0)]
+            visited = 0
+            while queue and visited < 160:
+                ctrl, depth = queue.pop(0)
+                visited += 1
+                try:
+                    ctype = getattr(ctrl, "ControlTypeName", "") or ""
+                    if ctype == "TabItemControl":
+                        name = " ".join((getattr(ctrl, "Name", "") or "").split()).strip()
+                        if name and name not in seen:
+                            seen.add(name)
+                            tabs.append(name)
+                        continue
+                    if depth < 8:
+                        for child in ctrl.GetChildren():
+                            queue.append((child, depth + 1))
+                except Exception:
+                    continue
+        return tabs
+    except Exception:
+        return []
+
+
+def plan_close_browser_tab(query: str = "", target_hwnd: int | None = None) -> dict:
+    """Resolve a specific or currently active browser tab for safe confirmation before closing."""
+    windows = list_open_windows()
+    browser_win: dict | None = None
+    if target_hwnd:
+        browser_win = next(
+            (w for w in windows if int(w.get("hwnd") or 0) == int(target_hwnd) and w["process"].lower() in _BROWSER_PROCESSES),
+            None,
+        )
+    if browser_win is None:
+        browser_win = next((w for w in windows if w["process"].lower() in _BROWSER_PROCESSES), None)
+    if browser_win is None:
+        return {"ok": False, "error": "No open browser window was found."}
+
+    q = " ".join(_strip_wake_word(query or "").lower().split())
+    q = re.sub(r"^(?:the|my|this|current|active)\s+", "", q)
+    q = re.sub(r"\s*(?:chrome|browser)?\s*\btab\b$", "", q).strip()
+    if not q or q in {"it", "that", "this", "current", "active", "chrome", "browser"}:
+        return {
+            "ok": True,
+            "hwnd": browser_win["hwnd"],
+            "process": browser_win["process"],
+            "window_title": browser_win["title"],
+            "tab_title": browser_win["title"],
+            "mode": "active_tab",
+            "query": "",
+        }
+
+    tabs = list_browser_tabs(int(browser_win["hwnd"]))
+    q_tokens = q.split()
+    exact = next((t for t in tabs if t.lower() == q), None)
+    sub = next((t for t in tabs if q in t.lower()), None)
+    tok = next((t for t in tabs if all(tk in t.lower() for tk in q_tokens)), None)
+    matched = exact or sub or tok
+    if not matched:
+        hint = f" Open tabs: {', '.join(tabs[:6])}" if tabs else ""
+        return {"ok": False, "error": f"No open browser tab matched `{q}`.{hint}"}
+
+    return {
+        "ok": True,
+        "hwnd": browser_win["hwnd"],
+        "process": browser_win["process"],
+        "window_title": browser_win["title"],
+        "tab_title": matched,
+        "mode": "named_tab",
+        "query": q,
+    }
+
+
+def _send_ctrl_w(hwnd: int) -> tuple[bool, str]:
+    """Focus browser HWND and send Ctrl+W via Win32 SendInput."""
+    if not hwnd or not win32gui.IsWindow(hwnd):
+        return False, "The browser window is no longer open."
+    title = win32gui.GetWindowText(hwnd).strip() or "Browser"
+    try:
+        _focus_hwnd_force(hwnd)
+        time.sleep(0.12)
+        INPUT_KEYBOARD = 1
+        KEYEVENTF_KEYUP = 0x0002
+        VK_CONTROL = 0x11
+        VK_W = 0x57
+        inputs = [
+            _INPUT(type=INPUT_KEYBOARD, union=_INPUT_UNION(ki=_KEYBDINPUT(VK_CONTROL, 0, 0, 0, 0))),
+            _INPUT(type=INPUT_KEYBOARD, union=_INPUT_UNION(ki=_KEYBDINPUT(VK_W, 0, 0, 0, 0))),
+            _INPUT(type=INPUT_KEYBOARD, union=_INPUT_UNION(ki=_KEYBDINPUT(VK_W, 0, KEYEVENTF_KEYUP, 0, 0))),
+            _INPUT(type=INPUT_KEYBOARD, union=_INPUT_UNION(ki=_KEYBDINPUT(VK_CONTROL, 0, KEYEVENTF_KEYUP, 0, 0))),
+        ]
+        arr = (_INPUT * len(inputs))(*inputs)
+        sent = ctypes.windll.user32.SendInput(len(inputs), arr, ctypes.sizeof(_INPUT))
+        if sent != len(inputs):
+            return False, f"SendInput sent {sent}/{len(inputs)} key events to `{title}`."
+        return True, f"Closed active tab in `{title}`."
+    except Exception as exc:
+        return False, f"Could not close browser tab: {exc}"
+
+
+def execute_close_browser_tab(payload: dict, dry_run: bool = False) -> str:
+    """Close the confirmed active or named browser tab via UIA or Ctrl+W."""
+    hwnd = int(payload.get("hwnd") or 0)
+    tab_title = str(payload.get("tab_title") or "active tab")
+    mode = str(payload.get("mode") or "active_tab")
+    if dry_run:
+        return f"[Dry-run] Would close browser tab `{tab_title}` ({mode})."
+    if not hwnd or not win32gui.IsWindow(hwnd):
+        return f"Browser window for tab `{tab_title}` is already closed."
+
+    if mode == "named_tab":
+        try:
+            import uiautomation as auto
+
+            with auto.UIAutomationInitializerInThread():
+                root = auto.ControlFromHandle(hwnd)
+                queue: list[tuple[auto.Control, int]] = [(root, 0)]
+                visited = 0
+                while queue and visited < 160:
+                    ctrl, depth = queue.pop(0)
+                    visited += 1
+                    try:
+                        ctype = getattr(ctrl, "ControlTypeName", "") or ""
+                        name = " ".join((getattr(ctrl, "Name", "") or "").split()).strip()
+                        if ctype == "TabItemControl" and (name == tab_title or tab_title.lower() in name.lower()):
+                            for child in ctrl.GetChildren():
+                                c_type = getattr(child, "ControlTypeName", "") or ""
+                                c_name = (getattr(child, "Name", "") or "").lower()
+                                if c_type == "ButtonControl" and "close" in c_name and hasattr(child, "GetInvokePattern"):
+                                    child.GetInvokePattern().Invoke()
+                                    return f"Closed browser tab `{name}`."
+                            if hasattr(ctrl, "GetSelectionItemPattern"):
+                                ctrl.GetSelectionItemPattern().Select()
+                                ok, _ = _send_ctrl_w(hwnd)
+                                if ok:
+                                    return f"Closed browser tab `{name}`."
+                            break
+                        if depth < 8 and ctype != "TabItemControl":
+                            for child in ctrl.GetChildren():
+                                queue.append((child, depth + 1))
+                    except Exception:
+                        continue
+        except Exception:
+            pass
+        return f"Could not close tab `{tab_title}` directly via UIA."
+
+    _, msg = _send_ctrl_w(hwnd)
+    return msg
 
 
 def execute_close_app(payload: dict) -> str:

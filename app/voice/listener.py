@@ -13,8 +13,6 @@ from PySide6.QtCore import QObject, Signal
 
 from app.config import AUDIO_MODELS_DIR
 
-_INITIAL_PROMPT = "Jude, WhatsApp, Chrome, Microsoft Word."
-
 _PROMPT_VOCAB = {
     "jude",
     "whatsapp",
@@ -106,26 +104,38 @@ def _preprocess_audio(clip: np.ndarray, sample_rate: int = 16000) -> tuple[np.nd
         max_frame_rms = float(np.sqrt(np.mean(filtered * filtered)))
 
     max_abs = float(np.max(np.abs(filtered)))
-    if max_abs > 0.015:
-        gain = min(0.85 / max_abs, 12.0)
+    if max_abs > 0.005:
+        gain = min(0.85 / max_abs, 25.0)
         filtered = np.clip(filtered * gain, -1.0, 1.0)
     return filtered, max_frame_rms
 
 
 def _is_prompt_echo(text: str) -> bool:
-    """Detect pure noun echoes of _INITIAL_PROMPT/hotwords when no action/question was spoken."""
+    """Detect prompt/hotword echoes or repetitive Whisper loops when no command was spoken."""
     words = [w for w in re.sub(r"[^\w\s]", " ", text.lower()).split() if w]
-    if not words or len(words) > 6:
+    if not words:
         return False
+    if len(words) >= 4 and (len(set(words)) / len(words)) < 0.45:
+        return True
     if any(w in _ACTION_VERBS for w in words):
         return False
     return all(w in _PROMPT_VOCAB for w in words)
 
 
+def contains_wake_word(text: str) -> bool:
+    """Return True if normalized text addresses J.U.D.E. directly."""
+    return bool(re.search(r"\b(?:jude|hey\s+jude|hi\s+jude|hello\s+jude)\b", text or "", flags=re.IGNORECASE))
+
+
 def normalize_wake_word(text: str) -> str:
     """Correct common Whisper acoustic near-misses for J.U.D.E. and desktop app names."""
-    fixed = re.sub(r"\b(hey|hi|hello)\s+(?:dude|jood|june|jewel|judi)\b", r"\1 Jude", text, flags=re.IGNORECASE)
-    fixed = re.sub(r"^(?:dude|jood)\b", "Jude", fixed, flags=re.IGNORECASE)
+    fixed = re.sub(
+        r"\b(hey|hi|hello)\s+(?:dude|jood|june|jewel|judi|jute|judd)\b",
+        r"\1 Jude",
+        text,
+        flags=re.IGNORECASE,
+    )
+    fixed = re.sub(r"^(?:dude|jood|jute|judd)\b", "Jude", fixed, flags=re.IGNORECASE)
     fixed = re.sub(r"\b(?:wordset|word\s+set|watts\s*app|what['’]s\s+app)\b", "WhatsApp", fixed, flags=re.IGNORECASE)
     fixed = re.sub(
         r"\b(open|launch|start|close|focus)\s+(?:word\s+app|word\s*,\s*sir|word\s+sir|what\s+app|concept)\b",
@@ -148,12 +158,15 @@ class VoiceListener(QObject):
         self,
         enabled: bool | None = None,
         echo_guard_fn: Callable[[], bool] | None = None,
+        wake_word_only: bool = True,
         parent: QObject | None = None,
     ) -> None:
         super().__init__(parent)
         headless = os.environ.get("JUDE_HEADLESS_TEST") == "1"
         self._enabled: bool = False if headless else (True if enabled is None else bool(enabled))
         self._paused: bool = False
+        self._wake_word_only: bool = bool(wake_word_only)
+        self._followup_until: float = 0.0
         self._stop_event = threading.Event()
         self._lock = threading.Lock()
         self._echo_guard_fn = echo_guard_fn
@@ -173,6 +186,31 @@ class VoiceListener(QObject):
     def enabled(self) -> bool:
         with self._lock:
             return self._enabled
+
+    @property
+    def wake_word_only(self) -> bool:
+        with self._lock:
+            return self._wake_word_only
+
+    def set_wake_word_only(self, enabled: bool) -> None:
+        with self._lock:
+            self._wake_word_only = bool(enabled)
+
+    def mark_conversation_active(self, seconds: float = 12.0) -> None:
+        """Open a temporary hands-free follow-up window after addressing J.U.D.E."""
+        with self._lock:
+            self._followup_until = time.monotonic() + max(0.0, float(seconds))
+
+    def should_accept_utterance(self, text: str) -> bool:
+        """Gate utterances on Wake-Word Mode ('Jude') unless inside the 12s follow-up window."""
+        with self._lock:
+            wake_only = self._wake_word_only
+            active_until = self._followup_until
+        accepted = (not wake_only) or contains_wake_word(text) or (time.monotonic() < active_until)
+        if accepted:
+            with self._lock:
+                self._followup_until = time.monotonic() + 12.0
+        return accepted
 
     def set_enabled(self, enabled: bool) -> None:
         with self._lock:
@@ -246,10 +284,10 @@ class VoiceListener(QObject):
                             if len(pre_roll) > 6:  # 600 ms pre-roll protects word starts
                                 pre_roll.pop(0)
 
-                            thresh = max(0.016, noise_floor * 3.2)
+                            thresh = max(0.007, noise_floor * 2.2)
                             if rms >= thresh:
                                 speech_hits += 1
-                                if speech_hits >= 3:
+                                if speech_hits >= 2:
                                     in_speech = True
                                     silence_frames = 0
                                     frames = list(pre_roll)
@@ -259,7 +297,7 @@ class VoiceListener(QObject):
                                 noise_floor = 0.92 * noise_floor + 0.08 * min(rms, 0.02)
                         else:
                             frames.append(chunk)
-                            cont_thresh = max(0.010, noise_floor * 2.1)
+                            cont_thresh = max(0.005, noise_floor * 1.7)
                             if rms < cont_thresh:
                                 silence_frames += 1
                             else:
@@ -275,9 +313,9 @@ class VoiceListener(QObject):
 
                                 dur_sec = len(clip) / float(sample_rate)
                                 proc_clip, active_rms = _preprocess_audio(clip, sample_rate)
-                                if dur_sec >= 0.45 and active_rms >= max(0.016, noise_floor * 3.0):
+                                if dur_sec >= 0.40 and active_rms >= max(0.007, noise_floor * 2.0):
                                     text = self._transcribe_clip(model, proc_clip, active_rms)
-                                    if text:
+                                    if text and self.should_accept_utterance(text):
                                         self.utterance_ready.emit(text)
                                         break
                                 self.speech_ended.emit()
@@ -299,12 +337,11 @@ class VoiceListener(QObject):
             "no_speech_threshold": 0.60,
             "vad_filter": True,
             "vad_parameters": {
-                "threshold": 0.55,
-                "min_speech_duration_ms": 250,
+                "threshold": 0.42,
+                "min_speech_duration_ms": 200,
                 "min_silence_duration_ms": 500,
-                "speech_pad_ms": 250,
+                "speech_pad_ms": 300,
             },
-            "initial_prompt": _INITIAL_PROMPT,
             "condition_on_previous_text": False,
             "hotwords": "Jude WhatsApp Chrome Google Word Explorer Terminal CMD VMware",
         }

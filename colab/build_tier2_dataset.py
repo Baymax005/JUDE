@@ -11,6 +11,7 @@ _SCHEMAS_PATH = _COLAB_DIR / "jude_tool_schemas.json"
 _CORE_TOOLS = (
     "open_app_or_site",
     "close_app",
+    "close_browser_tab",
     "list_windows",
     "focus_window",
     "window_control",

@@ -17,6 +17,7 @@ from app.tier1.actions import (
     open_target,
     open_terminal,
     plan_close_app,
+    plan_close_browser_tab,
     plan_windows_command,
 )
 from app.tier1.memory import (
@@ -304,6 +305,22 @@ AGENT_TOOL_SCHEMAS: list[dict] = [
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "close_browser_tab",
+            "description": "Stage closing a specific or active tab in Chrome/Edge/Firefox for confirmation.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {
+                        "type": "string",
+                        "description": "Optional tab title keyword (e.g. 'Wikipedia'); omit or leave empty for the active tab.",
+                    },
+                },
+            },
+        },
+    },
 ]
 
 _TOOL_BY_NAME: dict[str, dict] = {
@@ -313,6 +330,7 @@ _TOOL_BY_NAME: dict[str, dict] = {
 _CORE_TOOLS = (
     "open_app_or_site",
     "close_app",
+    "close_browser_tab",
     "list_windows",
     "focus_window",
     "window_control",
@@ -355,9 +373,16 @@ def select_tools_for_turn(user_text: str, live_ctx: str = "") -> list[dict]:
     return [_TOOL_BY_NAME[n] for n in names if n in _TOOL_BY_NAME]
 
 
-_TOOL_CALL_TAG_RE = re.compile(r"<tool_call>\s*(\{.*?\})\s*</tool_call>", flags=re.DOTALL)
+_TOOL_CALL_TAG_RE = re.compile(
+    r"<(?:tool_call|function_call)>\s*(\{.*?\})\s*</(?:tool_call|function_call)>",
+    flags=re.DOTALL | re.IGNORECASE,
+)
+_ANY_TOOL_TAG_STRIP_RE = re.compile(
+    r"<(?:tool_call|function_call|function_calls)>.*?</(?:tool_call|function_call|function_calls)>",
+    flags=re.DOTALL | re.IGNORECASE,
+)
 _FAKE_TOOL_CLAIM_RE = re.compile(
-    r"(?:\bI\s+(?:called|executed|ran|invoked)\s+(?:window_control|close_app|open_app_or_site|"
+    r"(?:\bI\s+(?:called|executed|ran|invoked)\s+(?:window_control|close_app|close_browser_tab|open_app_or_site|"
     r"open_terminal|run_windows_command|google_search|read_active_screen|edit_word_doc|create_word_doc|"
     r"list_windows|focus_window)\b"
     r"|\bStaged\s+opening\b|\bUsed\s+Google\s+Search\s+on\s+Chrome\b)",
@@ -625,6 +650,21 @@ def _execute_tool_call(
         }
         return json.dumps({"ok": True, "staged": True}, ensure_ascii=False), spec, sources
 
+    if name == "close_browser_tab":
+        plan = plan_close_browser_tab(str(args.get("query") or ""), target_hwnd=target_hwnd)
+        if not plan.get("ok"):
+            return json.dumps(plan, ensure_ascii=False), None, sources
+        spec = {
+            "kind": "close_tab",
+            "title": "Confirm Closing Browser Tab",
+            "summary": f"Close browser tab `{plan['tab_title']}` in {plan['process']}?",
+            "intent": "CLOSE_TAB",
+            "confidence": 1.0,
+            "target_path": f"{plan['tab_title']} ({plan['process']})",
+            "payload": plan,
+        }
+        return json.dumps({"ok": True, "staged": True}, ensure_ascii=False), spec, sources
+
     return json.dumps({"ok": False, "error": f"Unknown tool: {name}"}), None, sources
 
 
@@ -666,7 +706,7 @@ def run_agent_turn(
         msg = resp["message"]
         tool_calls = _extract_tool_calls(msg)
         if not tool_calls:
-            reply = _TOOL_CALL_TAG_RE.sub("", str(msg.get("content") or "")).strip()
+            reply = _ANY_TOOL_TAG_STRIP_RE.sub("", _TOOL_CALL_TAG_RE.sub("", str(msg.get("content") or ""))).strip()
             if not tools_used and _FAKE_TOOL_CLAIM_RE.search(reply):
                 reply = "I didn't run any action for that yet. Tell me clearly which app or window you want me to act on."
             if not reply:

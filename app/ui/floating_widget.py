@@ -104,7 +104,7 @@ class JudeFloatingWindow(QWidget):
         # Expandable HUD Card (hidden in compact floating mode)
         self.hud_card = QFrame()
         self.hud_card.setObjectName("hudCard")
-        self.hud_card.setFixedWidth(460)
+        self.hud_card.setFixedWidth(530)
         self.hud_card.setStyleSheet(
             """
             QFrame#hudCard {
@@ -132,8 +132,8 @@ class JudeFloatingWindow(QWidget):
                 color: #E2E8F0;
                 border: 1px solid #334155;
                 border-radius: 8px;
-                padding: 4px 9px;
-                font-size: 12px;
+                padding: 4px 7px;
+                font-size: 11px;
                 font-weight: 600;
             }
             QPushButton.iconBtn:hover {
@@ -245,6 +245,10 @@ class JudeFloatingWindow(QWidget):
         self.clear_btn.setToolTip("Clear chat history")
         self.clear_btn.clicked.connect(self.clear_chat)
 
+        self.wake_btn = QPushButton()
+        self.wake_btn.setProperty("class", "iconBtn")
+        self.wake_btn.clicked.connect(self.toggle_wake_mode)
+
         self.hud_mic_btn = QPushButton()
         self.hud_mic_btn.setProperty("class", "iconBtn")
         self.hud_mic_btn.clicked.connect(self.toggle_mic)
@@ -255,6 +259,7 @@ class JudeFloatingWindow(QWidget):
 
         header_row_2.addWidget(self.memory_btn)
         header_row_2.addWidget(self.clear_btn)
+        header_row_2.addWidget(self.wake_btn)
         header_row_2.addStretch(1)
         header_row_2.addWidget(self.hud_mic_btn)
         header_row_2.addWidget(self.hud_mute_btn)
@@ -347,6 +352,7 @@ class JudeFloatingWindow(QWidget):
         root.addWidget(self.dock_container, 0, Qt.AlignmentFlag.AlignRight)
         self._refresh_mute_labels()
         self._refresh_mic_labels()
+        self._refresh_wake_label()
         self.adjustSize()
 
     def _setup_tray(self) -> None:
@@ -374,6 +380,8 @@ class JudeFloatingWindow(QWidget):
         memory_act.triggered.connect(self.open_memory_manager)
         mic_act = QAction("Toggle Microphone", self)
         mic_act.triggered.connect(self.toggle_mic)
+        wake_act = QAction("Toggle Wake Word Mode", self)
+        wake_act.triggered.connect(self.toggle_wake_mode)
         mute_act = QAction("Toggle Voice Mute", self)
         mute_act.triggered.connect(self.toggle_mute)
         reset_act = QAction("Reset Widget Position", self)
@@ -384,6 +392,7 @@ class JudeFloatingWindow(QWidget):
         menu.addAction(toggle_act)
         menu.addAction(memory_act)
         menu.addAction(mic_act)
+        menu.addAction(wake_act)
         menu.addAction(mute_act)
         menu.addAction(reset_act)
         menu.addSeparator()
@@ -437,6 +446,19 @@ class JudeFloatingWindow(QWidget):
         label = "Mic On" if on else "Mic Off"
         self.mini_mic_btn.setText(label)
         self.hud_mic_btn.setText(label)
+
+    def _refresh_wake_label(self) -> None:
+        wake_only = self.listener.wake_word_only
+        self.wake_btn.setText("Wake: Jude" if wake_only else "Listen: All")
+        self.wake_btn.setToolTip(
+            "Wake-Word Mode active: ignores background conversation unless you say 'Jude' (with a 12s follow-up window)."
+            if wake_only
+            else "Always-Listen Mode: processes every spoken phrase cleanly."
+        )
+
+    def toggle_wake_mode(self) -> None:
+        self.listener.set_wake_word_only(not self.listener.wake_word_only)
+        self._refresh_wake_label()
 
     def toggle_mic(self) -> None:
         self.listener.set_enabled(not self.listener.enabled)
@@ -580,6 +602,7 @@ class JudeFloatingWindow(QWidget):
         if resp.spoken_summary:
             self.speaker.speak(resp.spoken_summary)
 
+        self.listener.mark_conversation_active(12.0)
         self.listener.set_paused(False)
         QTimer.singleShot(2200, lambda: self.avatar.set_state(AvatarState.IDLE))
 

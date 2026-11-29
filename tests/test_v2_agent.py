@@ -375,7 +375,7 @@ def test_hud_two_row_layout_and_tts_markdown_strip() -> None:
     win.show()
     win.toggle_hud()
     app.processEvents()
-    for btn in (win.memory_btn, win.clear_btn, win.hud_mic_btn, win.hud_mute_btn, win.close_btn):
+    for btn in (win.memory_btn, win.clear_btn, win.wake_btn, win.hud_mic_btn, win.hud_mute_btn, win.close_btn):
         assert btn.width() >= btn.minimumSizeHint().width(), f"Clipped HUD button: {btn.text()}"
     win._quit_app()
     win.close()
@@ -516,8 +516,8 @@ def test_step2_chrome_file_manager_terminal_minimize_and_colab_artifacts() -> No
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
-    # 5. Locked 19 tool schemas + QLoRA JSONL datasets + Colab notebook structure validation
-    assert len(AGENT_TOOL_SCHEMAS) == 19, len(AGENT_TOOL_SCHEMAS)
+    # 5. Locked 20 tool schemas + QLoRA JSONL datasets + Colab notebook structure validation
+    assert len(AGENT_TOOL_SCHEMAS) == 20, len(AGENT_TOOL_SCHEMAS)
     schema_names = {s["function"]["name"] for s in AGENT_TOOL_SCHEMAS}
     colab_dir = ROOT_DIR / "colab"
     schemas_file = colab_dir / "jude_tool_schemas.json"
@@ -780,6 +780,105 @@ def test_start_menu_live_terminal_chrome_and_deictic_close() -> None:
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def test_wake_word_browser_screen_ocr_tab_close_and_function_call_tag() -> None:
+    import time
+    import numpy as np
+
+    from app.engine import JudeEngine
+    from app.tier2 import screen_reader as sr_mod
+    from app.tools.registry import _extract_tool_calls, run_agent_turn
+    from app.voice.listener import VoiceListener, _is_prompt_echo, _preprocess_audio
+
+    # 1. Wake-word gate + 12s follow-up window + zero prompt-loop echo + sensitive quiet voice boost
+    vl = VoiceListener(enabled=False, wake_word_only=True)
+    assert vl.should_accept_utterance("Who's this guy?") is False
+    assert vl.should_accept_utterance("Hey Jude, open Chrome") is True
+    assert vl.should_accept_utterance("Close this tab") is True  # within 12s follow-up window
+    with vl._lock:
+        vl._followup_until = time.monotonic() - 1.0
+    assert vl.should_accept_utterance("Just talking to a friend") is False
+
+    assert _is_prompt_echo("Jude, WhatsApp, Chrome, WhatsApp, Chrome, WhatsApp, Chrome, WhatsApp.") is True
+    t = np.arange(16000, dtype=np.float32) / 16000.0
+    conv_voice = 0.008 * np.sin(2.0 * np.pi * 440.0 * t)
+    boosted, conv_rms = _preprocess_audio(conv_voice, 16000)
+    assert conv_rms > 0.005 and float(np.max(np.abs(boosted))) > float(np.max(np.abs(conv_voice))) * 10.0
+
+    # 2. <function_call> tag parsing + stripped output guard
+    calls = _extract_tool_calls({"content": '<function_call>\n{"name": "list_windows", "arguments": {}}\n</function_call>'})
+    assert calls == [("list_windows", {})], calls
+
+    tmp = _make_temp_dir("wake_tab_ocr")
+    try:
+        class _MalformedTagOllama:
+            def get_history(self) -> list[dict]:
+                return []
+
+            def record_turn(self, u: str, a: str) -> None:
+                pass
+
+            def chat_with_tools(self, messages, tools, temperature=0.2, max_tokens=600):
+                return {
+                    "ok": True,
+                    "message": {
+                        "role": "assistant",
+                        "content": "<function_call>bad json</function_call> Checking open windows.",
+                    },
+                    "error": "",
+                }
+
+        turn = run_agent_turn(
+            user_text="Show windows",
+            ollama=_MalformedTagOllama(),
+            memory_db_path=tmp / "memory.db",
+            backups_dir=tmp / "backups",
+        )
+        assert "<function_call>" not in turn["reply"] and "Checking open windows." in turn["reply"], turn
+
+        # 3. Browser UIA sparse body falls back to cropped native WinRT OCR (top_crop_px=115)
+        fake_ocr = {
+            "ok": True,
+            "source": "browser_ocr",
+            "window_title": "anything - Google Search - Google Chrome",
+            "class_name": "Chrome_WidgetWin_1",
+            "process_name": "chrome.exe",
+            "focused_text": "Browser Page Viewport (Windows Native OCR)",
+            "selected_text": "",
+            "text": "anything Definition & Meaning",
+        }
+        with patch("app.tier2.screen_reader.win32gui.IsWindow", return_value=True), patch(
+            "app.tier2.screen_reader.win32gui.GetWindowText", return_value="anything - Google Search - Google Chrome"
+        ), patch("app.tier2.screen_reader.win32gui.GetClassName", return_value="Chrome_WidgetWin_1"), patch(
+            "app.tier2.screen_reader._get_process_name", return_value="chrome.exe"
+        ), patch("app.tier2.screen_reader._capture_window_ocr", return_value=fake_ocr) as mock_ocr:
+            ctx = sr_mod.capture_window_context(target_hwnd=1234)
+            assert ctx["source"] == "browser_ocr" and mock_ocr.called
+            assert mock_ocr.call_args.kwargs.get("top_crop_px") == 115
+
+        # 4. Close named browser tab stages close_tab confirmation & executes close_browser_tab
+        fake_wins = [
+            {"hwnd": 1234, "title": "anything - Google Search - Google Chrome", "process": "chrome.exe", "class_name": "Chrome_WidgetWin_1", "pid": 777}
+        ]
+        engine = JudeEngine(
+            memory_db_path=tmp / "memory.db",
+            backups_dir=tmp / "backups",
+            feedback_path=tmp / "feedback.jsonl",
+        )
+        with patch("app.tier1.actions.list_open_windows", return_value=fake_wins), patch(
+            "app.tier1.actions.list_browser_tabs", return_value=["New Tab", "Wikipedia - English", "anything - Google Search"]
+        ):
+            res_tab = engine.process("Close the Wikipedia tab", target_hwnd=1234)
+            assert res_tab.tier_used == "pending" and res_tab.pending is not None, res_tab
+            assert res_tab.pending.kind == "close_tab" and "Wikipedia" in res_tab.pending.payload["tab_title"]
+            res_tab.pending.payload["dry_run"] = True
+            done_tab = engine.confirm_pending(res_tab.pending.id)
+            assert "Wikipedia" in done_tab.reply and "Closed" not in done_tab.reply or "Would close" in done_tab.reply
+
+        print("[OK] Wake-word gate, <function_call> parser, browser OCR fallback & tab close passed")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def main() -> int:
     configure_d_drive_env()
     assert_no_c_drive_leakage()
@@ -794,6 +893,7 @@ def main() -> int:
     test_screen_grounding_lead_in_and_hallucination_guard()
     test_dock_alignment_win_cmd_confirm_and_mic_quality()
     test_start_menu_live_terminal_chrome_and_deictic_close()
+    test_wake_word_browser_screen_ocr_tab_close_and_function_call_tag()
     print("\nALL J.U.D.E. V2 AGENT TESTS PASSED!")
     return 0
 

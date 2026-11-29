@@ -18,6 +18,8 @@ from app.tier1.memory import build_user_profile_context
 from app.tier2.ollama_client import OllamaClient
 
 _VMWARE_PROCESS_NAMES = {"vmware.exe", "vmware-vmx.exe"}
+_BROWSER_PROCESS_NAMES = {"chrome.exe", "msedge.exe", "brave.exe", "firefox.exe"}
+_BROWSER_CHROME_SKIP_TYPES = {"TabControl", "TabItemControl", "ToolBarControl"}
 _PASSWORD_KEYWORDS = ("password", "passcode", "pin", "secret", "cvv", "token")
 _INTERACTIVE_CONTROL_TYPES = {
     "ButtonControl",
@@ -193,58 +195,70 @@ def ocr_image_windows(image_path: Path) -> str:
     return ""
 
 
-def capture_vmware_ocr(hwnd: int, max_chars: int = 3000) -> dict:
-    """Capture a VMware viewport screenshot and extract text via native Windows OCR."""
-    window_title = win32gui.GetWindowText(hwnd).strip() if hwnd else "VMware"
+def _capture_window_ocr(
+    hwnd: int,
+    top_crop_px: int = 0,
+    source: str = "vmware_ocr",
+    max_chars: int = 3000,
+) -> dict:
+    """Capture a window viewport screenshot (optionally cropping browser chrome) and run native Windows OCR."""
+    window_title = win32gui.GetWindowText(hwnd).strip() if hwnd else "Window"
     class_name = win32gui.GetClassName(hwnd).strip() if hwnd else ""
-    proc_name = _get_process_name(hwnd) or "vmware.exe"
+    proc_name = _get_process_name(hwnd) or ("vmware.exe" if source == "vmware_ocr" else "")
 
     tmp_dir = CACHE_DIR / "tmp"
     tmp_dir.mkdir(parents=True, exist_ok=True)
-    tmp_png = tmp_dir / f"vmware_ocr_{uuid.uuid4().hex[:8]}.png"
+    tmp_png = tmp_dir / f"{source}_{uuid.uuid4().hex[:8]}.png"
     try:
         rect = win32gui.GetWindowRect(hwnd)
         left, top, right, bottom = rect
-        if right <= left or bottom <= top:
+        crop_top = min(bottom - 20, top + max(0, int(top_crop_px))) if bottom > top + 40 else top
+        if right <= left or bottom <= crop_top:
             return {
                 "ok": False,
-                "source": "vmware_ocr",
+                "source": source,
                 "window_title": window_title,
                 "class_name": class_name,
                 "process_name": proc_name,
                 "focused_text": "",
                 "selected_text": "",
-                "text": "VMware window is minimized or has zero visible area.",
+                "text": "Target window is minimized or has zero visible area.",
             }
-        shot = ImageGrab.grab(bbox=(left, top, right, bottom), all_screens=True)
+        shot = ImageGrab.grab(bbox=(left, crop_top, right, bottom), all_screens=True)
         shot.save(str(tmp_png), format="PNG")
         ocr_text = ocr_image_windows(tmp_png)[:max_chars]
+        label = "Browser Page Viewport (Windows Native OCR)" if source == "browser_ocr" else "VMware Viewport (Windows Native OCR)"
         return {
             "ok": True,
-            "source": "vmware_ocr",
+            "source": source,
             "window_title": window_title,
             "class_name": class_name,
             "process_name": proc_name,
-            "focused_text": "VMware Viewport (Windows Native OCR)",
+            "focused_text": label,
             "selected_text": "",
-            "text": ocr_text or "(No readable text detected by Windows OCR in the VMware viewport.)",
+            "text": ocr_text or "(No readable text detected by Windows OCR in the viewport.)",
         }
     except Exception as exc:
         return {
             "ok": False,
-            "source": "vmware_ocr",
+            "source": source,
             "window_title": window_title,
             "class_name": class_name,
             "process_name": proc_name,
             "focused_text": "",
             "selected_text": "",
-            "text": f"VMware OCR capture failed: {exc}",
+            "text": f"Window OCR capture failed: {exc}",
         }
     finally:
         try:
             tmp_png.unlink(missing_ok=True)
         except OSError:
             pass
+
+
+def capture_vmware_ocr(hwnd: int, max_chars: int = 3000) -> dict:
+    """Capture a VMware viewport screenshot and extract text via native Windows OCR."""
+    return _capture_window_ocr(hwnd, top_crop_px=0, source="vmware_ocr", max_chars=max_chars)
 
 
 def _find_external_foreground_hwnd() -> int:
@@ -423,11 +437,14 @@ def capture_window_context(target_hwnd: int | None = None, max_chars: int = 2500
                 "text": "\n\n".join(parts)[:max_chars],
             }
 
+    is_browser = proc_name in _BROWSER_PROCESS_NAMES
+
     with auto.UIAutomationInitializerInThread():
         snippets: list[str] = []
         seen: set[str] = set()
         total_len = 0
         selected_found = ""
+        focused_text = ""
 
         def _add_snippet(val: str) -> None:
             nonlocal total_len
@@ -463,12 +480,33 @@ def capture_window_context(target_hwnd: int | None = None, max_chars: int = 2500
 
         try:
             root_ctrl = auto.ControlFromHandle(hwnd)
-            queue: list[tuple[auto.Control, int]] = [(root_ctrl, 0)]
+            start_ctrl = root_ctrl
+            if is_browser:
+                # Prefer DocumentControl page body inside browsers so tab/bookmark chrome isn't walked
+                bfs: list[tuple[auto.Control, int]] = [(root_ctrl, 0)]
+                bvis = 0
+                while bfs and bvis < 120:
+                    c, d = bfs.pop(0)
+                    bvis += 1
+                    try:
+                        if getattr(c, "ControlTypeName", "") == "DocumentControl":
+                            start_ctrl = c
+                            break
+                        if d < 7:
+                            for ch in c.GetChildren():
+                                bfs.append((ch, d + 1))
+                    except Exception:
+                        continue
+
+            queue: list[tuple[auto.Control, int]] = [(start_ctrl, 0)]
             visited = 0
             while queue and visited < 350 and total_len < max_chars:
                 ctrl, depth = queue.pop(0)
                 visited += 1
                 try:
+                    ctype = getattr(ctrl, "ControlTypeName", "") or ""
+                    if is_browser and ctype in _BROWSER_CHROME_SKIP_TYPES:
+                        continue
                     if _is_password_control(ctrl):
                         label = (ctrl.Name or "Password").strip()
                         _add_snippet(f"{label}: [REDACTED PASSWORD]")
@@ -499,16 +537,22 @@ def capture_window_context(target_hwnd: int | None = None, max_chars: int = 2500
         except Exception:
             pass
 
-        return {
-            "ok": True,
-            "source": "uia",
-            "window_title": window_title,
-            "class_name": class_name,
-            "process_name": proc_name,
-            "focused_text": focused_text,
-            "selected_text": selected_found,
-            "text": "\n".join(snippets),
-        }
+    page_text = "\n".join(snippets)
+    if is_browser and len(page_text.strip()) < 120:
+        ocr = _capture_window_ocr(hwnd, top_crop_px=115, source="browser_ocr", max_chars=max_chars)
+        if ocr.get("ok") and ocr.get("text"):
+            return ocr
+
+    return {
+        "ok": True,
+        "source": "uia",
+        "window_title": window_title,
+        "class_name": class_name,
+        "process_name": proc_name,
+        "focused_text": focused_text,
+        "selected_text": selected_found,
+        "text": page_text,
+    }
 
 
 def inspect_ui_elements(target_hwnd: int | None = None, max_controls: int = 50) -> dict:
@@ -636,8 +680,8 @@ def explain_screen(
         f"Capture Source: {ctx.get('source', 'uia')}\n"
         f"Focused Element: {ctx['focused_text'] or 'N/A'}\n"
         f"Captured Screen / Document Content:\n{body}\n\n"
-        "Describe ONLY the captured window title, app, and visible text above in 1-3 concise natural sentences. "
-        "NEVER invent or guess text, apps, or commands that are not present in the captured content."
+        "Describe ONLY the active tab's page content, window title, and visible text above in 1-3 concise natural sentences. "
+        "Do NOT confuse background tabs, bookmarks, or window chrome with the active page content, and NEVER invent text not present above."
     )
     return ollama.chat(
         prompt,

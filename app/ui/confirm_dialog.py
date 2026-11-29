@@ -170,7 +170,7 @@ class ConfirmationDialog(QDialog):
         cancel_btn.clicked.connect(self.reject)
         btn_row.addWidget(cancel_btn)
 
-        confirm_btn = QPushButton("Confirm & Execute" if pending.kind in {"vmware_cmd", "close_app", "win_cmd"} else "Confirm & Apply")
+        confirm_btn = QPushButton("Confirm & Execute" if pending.kind in {"vmware_cmd", "close_app", "close_tab", "win_cmd"} else "Confirm & Apply")
         confirm_btn.setObjectName("confirmBtn")
         confirm_btn.setDefault(True)
         confirm_btn.clicked.connect(self.accept)

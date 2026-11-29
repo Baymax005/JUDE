@@ -22,6 +22,7 @@ from app.router.intent_router import IntentRouter, RouteResult
 from app.tier1.actions import (
     control_window,
     execute_close_app,
+    execute_close_browser_tab,
     execute_compression,
     execute_windows_command,
     find_open_terminal_window,
@@ -30,6 +31,7 @@ from app.tier1.actions import (
     open_target,
     open_terminal,
     plan_close_app,
+    plan_close_browser_tab,
     plan_close_hwnd,
     plan_compression,
     plan_windows_command,
@@ -53,7 +55,7 @@ class PendingConfirmation:
     """Action awaiting explicit user confirmation before executing."""
 
     id: str
-    kind: str  # "compress", "word_edit", "word_create", "close_app", "vmware_cmd", or "win_cmd"
+    kind: str  # "compress", "word_edit", "word_create", "close_app", "close_tab", "vmware_cmd", or "win_cmd"
     title: str
     summary: str
     intent: str
@@ -227,6 +229,10 @@ _WIN_CTRL_RE = re.compile(
     r"(minimize|maximize|restore)(?:\s+(?:the\s+|my\s+)?(.+?))?[.?!]*$",
     flags=re.IGNORECASE,
 )
+_CLOSE_TAB_RE = re.compile(
+    r"^(?:(?:(?:hey|hi|hello)\s+)?jude[\s,:-]+)?(?:please\s+|(?:can|could|would)\s+you\s+)?close\s+(?:the\s+|my\s+)?(.+?\s+)?(?:chrome\s+|browser\s+)?tab\b[.?!]*$",
+    flags=re.IGNORECASE,
+)
 _CLOSE_APP_RE = re.compile(
     r"^(?:(?:(?:hey|hi|hello)\s+)?jude[\s,:-]+)?(?:please\s+|can\s+you\s+)?close\s+(.+?)[.?!]*$",
     flags=re.IGNORECASE,
@@ -394,6 +400,8 @@ def _match_deterministic_guard(
         return ("OPEN_TERMINAL_DIRECT", "tier1")
     if _WIN_CTRL_RE.match(stripped) or _WIN_CTRL_RE.match(cleaned):
         return ("WINDOW_CONTROL_DIRECT", "tier1")
+    if _CLOSE_TAB_RE.match(stripped) or _CLOSE_TAB_RE.match(cleaned):
+        return ("CLOSE_TAB_DIRECT", "tier2")
     if _CLOSE_APP_RE.match(stripped) or _CLOSE_APP_RE.match(cleaned):
         return ("CLOSE_APP_DIRECT", "tier2")
     if (
@@ -687,6 +695,50 @@ class JudeEngine:
                     router_ms=0.1,
                     total_ms=total_ms,
                     badge_text=f"Tier 1 · Fast · {total_ms:.1f} ms",
+                )
+            if guard_intent == "CLOSE_TAB_DIRECT":
+                stripped_tab = _strip_lead_ins(cleaned) or cleaned
+                m = _CLOSE_TAB_RE.match(stripped_tab) or _CLOSE_TAB_RE.match(cleaned)
+                raw_tab = (m.group(1) if m and m.group(1) else "").strip()
+                plan = plan_close_browser_tab(raw_tab, target_hwnd=target_hwnd)
+                total_ms = (time.perf_counter() - t_start) * 1000.0
+                if not plan.get("ok"):
+                    err = plan.get("error", "Couldn't find an open browser tab to close.")
+                    return EngineResponse(
+                        reply=err,
+                        spoken_summary=_spoken_excerpt(err),
+                        intent="CLOSE_TAB",
+                        tier_used="tier2",
+                        confidence=1.0,
+                        gate_action="direct",
+                        router_ms=0.1,
+                        total_ms=total_ms,
+                        badge_text=f"Tab · Close · {total_ms:.1f} ms",
+                    )
+                pid = uuid.uuid4().hex[:10]
+                pending = PendingConfirmation(
+                    id=pid,
+                    kind="close_tab",
+                    title="Confirm Closing Browser Tab",
+                    summary=f"Close browser tab `{plan['tab_title']}` in {plan['process']}?",
+                    intent="CLOSE_TAB",
+                    confidence=1.0,
+                    target_path=f"{plan['tab_title']} ({plan['process']})",
+                    payload={**plan, "original_text": cleaned, "router_ms": 0.1},
+                )
+                self._pending[pid] = pending
+                msg = f"Ready to close browser tab `{plan['tab_title']}`. Confirm to continue."
+                return EngineResponse(
+                    reply=msg,
+                    spoken_summary=f"Confirm closing tab {plan['tab_title'][:40]}.",
+                    intent="CLOSE_TAB",
+                    tier_used="pending",
+                    confidence=1.0,
+                    gate_action="confirm",
+                    router_ms=0.1,
+                    total_ms=total_ms,
+                    badge_text=f"Tab · Confirm ({total_ms:.0f} ms)",
+                    pending=pending,
                 )
             if guard_intent == "CLOSE_APP_DIRECT":
                 stripped_close = _strip_lead_ins(cleaned) or cleaned
@@ -1076,6 +1128,23 @@ class JudeEngine:
                 router_ms=router_ms,
                 total_ms=total_ms,
                 badge_text=f"Agent · Created · {total_ms:.0f} ms",
+            )
+
+        if pending.kind == "close_tab":
+            dry_run = bool(pending.payload.get("dry_run", False))
+            reply = execute_close_browser_tab(pending.payload, dry_run=dry_run)
+            log_activity("close_tab", str(pending.payload.get("tab_title", "tab"))[:80], "", db_path=self.memory_db_path)
+            total_ms = (time.perf_counter() - t_start) * 1000.0
+            return EngineResponse(
+                reply=reply,
+                spoken_summary=_spoken_excerpt(reply),
+                intent=pending.intent,
+                tier_used="tier2",
+                confidence=pending.confidence,
+                gate_action="direct",
+                router_ms=router_ms,
+                total_ms=total_ms,
+                badge_text=f"Tab · Closed · {total_ms:.0f} ms",
             )
 
         if pending.kind == "close_app":
