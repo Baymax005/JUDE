@@ -4,6 +4,7 @@ import os
 import subprocess
 import uuid
 from pathlib import Path
+from typing import Callable
 
 import psutil
 import pythoncom
@@ -20,6 +21,38 @@ from app.tier2.ollama_client import OllamaClient
 _VMWARE_PROCESS_NAMES = {"vmware.exe", "vmware-vmx.exe"}
 _BROWSER_PROCESS_NAMES = {"chrome.exe", "msedge.exe", "brave.exe", "firefox.exe"}
 _BROWSER_CHROME_SKIP_TYPES = {"TabControl", "TabItemControl", "ToolBarControl"}
+
+_SCREEN_SCAN_CALLBACK: Callable[[tuple[int, int, int, int], str], None] | None = None
+
+
+def set_screen_scan_callback(
+    cb: Callable[[tuple[int, int, int, int], str], None] | None,
+) -> None:
+    """Register or clear the UI callback notified when J.U.D.E. reads or snapshots a window."""
+    global _SCREEN_SCAN_CALLBACK
+    _SCREEN_SCAN_CALLBACK = cb
+
+
+def _notify_screen_scan(rect: tuple[int, int, int, int], label: str = "Reading screen") -> None:
+    cb = _SCREEN_SCAN_CALLBACK
+    if cb is None:
+        return
+    try:
+        cb(rect, label)
+    except Exception:
+        pass
+
+
+def _notify_hwnd_rect(hwnd: int, label: str = "Reading screen", top_crop_px: int = 0) -> None:
+    if not hwnd:
+        return
+    try:
+        left, top, right, bottom = win32gui.GetWindowRect(hwnd)
+        crop_top = min(bottom - 20, top + max(0, int(top_crop_px))) if bottom > top + 40 else top
+        if right > left and bottom > crop_top:
+            _notify_screen_scan((int(left), int(crop_top), int(right), int(bottom)), label)
+    except Exception:
+        pass
 _PASSWORD_KEYWORDS = ("password", "passcode", "pin", "secret", "cvv", "token")
 _INTERACTIVE_CONTROL_TYPES = {
     "ButtonControl",
@@ -225,6 +258,8 @@ def _capture_window_ocr(
                 "text": "Target window is minimized or has zero visible area.",
             }
         shot = ImageGrab.grab(bbox=(left, crop_top, right, bottom), all_screens=True)
+        scan_label = "Scanning browser page" if source == "browser_ocr" else "Scanning VMware viewport"
+        _notify_screen_scan((int(left), int(crop_top), int(right), int(bottom)), scan_label)
         shot.save(str(tmp_png), format="PNG")
         ocr_text = ocr_image_windows(tmp_png)[:max_chars]
         label = "Browser Page Viewport (Windows Native OCR)" if source == "browser_ocr" else "VMware Viewport (Windows Native OCR)"
@@ -421,6 +456,7 @@ def capture_window_context(target_hwnd: int | None = None, max_chars: int = 2500
     if class_name == "OpusApp" or " - word" in window_title.lower():
         word_ctx = _read_word_com_context(max_chars=max_chars)
         if word_ctx:
+            _notify_hwnd_rect(hwnd, "Reading Word document")
             parts = []
             if word_ctx["selected_text"] and len(word_ctx["selected_text"]) >= 2:
                 parts.append(f"Highlighted Selection:\n{word_ctx['selected_text']}")
@@ -543,6 +579,7 @@ def capture_window_context(target_hwnd: int | None = None, max_chars: int = 2500
         if ocr.get("ok") and ocr.get("text"):
             return ocr
 
+    _notify_hwnd_rect(hwnd, "Reading screen")
     return {
         "ok": True,
         "source": "uia",
@@ -618,6 +655,7 @@ def inspect_ui_elements(target_hwnd: int | None = None, max_controls: int = 50) 
         except Exception as exc:
             return {"ok": False, "window_title": window_title, "controls": controls[:cap], "error": str(exc)}
 
+    _notify_hwnd_rect(hwnd, "Inspecting UI")
     return {
         "ok": True,
         "source": "uia",

@@ -879,6 +879,78 @@ def test_wake_word_browser_screen_ocr_tab_close_and_function_call_tag() -> None:
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def test_screen_scan_glow_overlay_and_callback() -> None:
+    from PIL import Image
+    from PySide6.QtCore import Qt
+    from PySide6.QtWidgets import QApplication
+
+    from app.tier2 import screen_reader as sr_mod
+    from app.ui.floating_widget import JudeFloatingWindow
+    from app.ui.scan_overlay import ScreenScanGlowOverlay, physical_to_logical_rect
+
+    # 1. Physical Win32 pixels -> logical Qt coordinates scaling
+    assert physical_to_logical_rect(0, 0, 1920, 1080, dpr=1.25) == (0, 0, 1536, 864)
+
+    # 2. Pure QPainter click-through overlay renders cleanly and hides cleanly
+    app = QApplication.instance() or QApplication([])
+    overlay = ScreenScanGlowOverlay()
+    flags = overlay.windowFlags()
+    assert bool(flags & Qt.WindowType.WindowTransparentForInput)
+    assert bool(flags & Qt.WindowType.FramelessWindowHint)
+    assert bool(flags & Qt.WindowType.WindowStaysOnTopHint)
+
+    overlay.flash_rect(20, 30, 420, 330, label="Scanning browser page", duration_ms=1800)
+    app.processEvents()
+    assert overlay.isVisible() and overlay.width() >= 24 and overlay.height() >= 24
+    pix = overlay.grab()
+    assert not pix.isNull() and pix.width() == overlay.width()
+    overlay.hide()
+    overlay.close()
+    app.processEvents()
+
+    # 3. screen_reader callback fires AFTER ImageGrab.grab (for cropped OCR) and for UIA
+    events: list[tuple[tuple[int, int, int, int], str]] = []
+    sr_mod.set_screen_scan_callback(lambda rect, lbl: events.append((rect, lbl)))
+    try:
+        dummy_img = Image.new("RGB", (200, 150), color="white")
+        with patch("app.tier2.screen_reader.win32gui.GetWindowRect", return_value=(100, 50, 900, 650)), patch(
+            "app.tier2.screen_reader.win32gui.GetWindowText", return_value="anything - Google Search - Chrome"
+        ), patch("app.tier2.screen_reader.win32gui.GetClassName", return_value="Chrome_WidgetWin_1"), patch(
+            "app.tier2.screen_reader._get_process_name", return_value="chrome.exe"
+        ), patch("app.tier2.screen_reader.ImageGrab.grab", return_value=dummy_img) as mock_grab, patch(
+            "app.tier2.screen_reader.ocr_image_windows", return_value="anything Definition"
+        ):
+            def _assert_not_emitted_before_grab(*args, **kwargs):
+                assert len(events) == 0, "Overlay must NOT fire before ImageGrab captures pixels"
+                return dummy_img
+
+            mock_grab.side_effect = _assert_not_emitted_before_grab
+            res = sr_mod._capture_window_ocr(1234, top_crop_px=115, source="browser_ocr")
+            assert res["ok"] and len(events) == 1
+            assert events[0][0] == (100, 165, 900, 650)
+            assert "browser" in events[0][1].lower()
+
+        events.clear()
+        with patch("app.tier2.screen_reader.win32gui.IsWindow", return_value=True), patch(
+            "app.tier2.screen_reader.win32gui.GetWindowRect", return_value=(10, 20, 810, 620)
+        ), patch("app.tier2.screen_reader.win32gui.GetWindowText", return_value="Notepad"), patch(
+            "app.tier2.screen_reader.win32gui.GetClassName", return_value="Notepad"
+        ), patch("app.tier2.screen_reader._get_process_name", return_value="notepad.exe"):
+            sr_mod.capture_window_context(target_hwnd=5678)
+            assert len(events) == 1 and events[0][0] == (10, 20, 810, 620)
+    finally:
+        sr_mod.set_screen_scan_callback(None)
+
+    # 4. JudeFloatingWindow wires and tears down callback cleanly
+    win = JudeFloatingWindow()
+    assert sr_mod._SCREEN_SCAN_CALLBACK is not None
+    win._quit_app()
+    win.close()
+    app.processEvents()
+    assert sr_mod._SCREEN_SCAN_CALLBACK is None
+    print("[OK] Screen scan glow overlay & clean post-capture callback passed")
+
+
 def main() -> int:
     configure_d_drive_env()
     assert_no_c_drive_leakage()
@@ -894,6 +966,7 @@ def main() -> int:
     test_dock_alignment_win_cmd_confirm_and_mic_quality()
     test_start_menu_live_terminal_chrome_and_deictic_close()
     test_wake_word_browser_screen_ocr_tab_close_and_function_call_tag()
+    test_screen_scan_glow_overlay_and_callback()
     print("\nALL J.U.D.E. V2 AGENT TESTS PASSED!")
     return 0
 

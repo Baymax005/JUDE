@@ -23,9 +23,11 @@ from PySide6.QtWidgets import (
 )
 
 from app.engine import EngineResponse, JudeEngine
+from app.tier2.screen_reader import set_screen_scan_callback
 from app.ui.confirm_dialog import ConfirmationDialog
 from app.ui.jude_avatar import AvatarState, JudeAvatarWidget, build_jude_tray_icon
 from app.ui.memory_dialog import MemoryManagerDialog
+from app.ui.scan_overlay import ScreenScanGlowOverlay
 from app.voice.listener import VoiceListener
 from app.voice.tts import VoiceSpeaker
 
@@ -50,6 +52,8 @@ class _TaskWorker(QObject):
 class JudeFloatingWindow(QWidget):
     """Frameless always-on-top floating J.U.D.E. widget + expandable HUD."""
 
+    screen_scan_requested = Signal(int, int, int, int, str)
+
     def __init__(
         self,
         engine: JudeEngine | None = None,
@@ -67,6 +71,7 @@ class JudeFloatingWindow(QWidget):
         self._active_thread: QThread | None = None
         self._active_worker: _TaskWorker | None = None
         self._history_html: list[str] = []
+        self.scan_overlay = ScreenScanGlowOverlay()
 
         self.setWindowTitle("J.U.D.E.")
         self.setWindowIcon(build_jude_tray_icon())
@@ -85,6 +90,8 @@ class JudeFloatingWindow(QWidget):
         self.listener.speech_ended.connect(self._on_speech_ended)
         self.listener.utterance_ready.connect(self._on_voice_utterance)
         self.listener.status_changed.connect(self._append_system_message)
+        self.screen_scan_requested.connect(self._on_screen_scan_requested)
+        set_screen_scan_callback(self._emit_screen_scan)
 
         # Track last external active window so "Explain Screen" sees the app behind J.U.D.E.
         self._fg_timer = QTimer(self)
@@ -606,7 +613,18 @@ class JudeFloatingWindow(QWidget):
         self.listener.set_paused(False)
         QTimer.singleShot(2200, lambda: self.avatar.set_state(AvatarState.IDLE))
 
+    def _emit_screen_scan(self, rect: tuple[int, int, int, int], label: str = "Reading screen") -> None:
+        left, top, right, bottom = rect
+        self.screen_scan_requested.emit(int(left), int(top), int(right), int(bottom), str(label or "Reading screen"))
+
+    def _on_screen_scan_requested(
+        self, left: int, top: int, right: int, bottom: int, label: str
+    ) -> None:
+        self.scan_overlay.flash_rect(left, top, right, bottom, label=label, duration_ms=1800)
+
     def _quit_app(self) -> None:
+        set_screen_scan_callback(None)
+        self.scan_overlay.close()
         self.listener.stop()
         self.speaker.stop()
         if self.tray_icon is not None:
