@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from datetime import datetime
 import os
 import subprocess
 import uuid
@@ -670,8 +671,10 @@ def get_live_context_header(
     target_hwnd: int | None = None,
     memory_db_path: Path = MEMORY_DB_PATH,
 ) -> str:
-    """Return a compact <=4-line live context summary for Tier 2 tool-calling prompts."""
-    lines: list[str] = []
+    """Return a compact <=5-line live context summary for Tier 2 tool-calling prompts."""
+    lines: list[str] = [
+        f"Current System Date/Time: {datetime.now().strftime('%A, %B %d, %Y %I:%M %p')}"
+    ]
     hwnd = target_hwnd or _find_external_foreground_hwnd()
     if hwnd and win32gui.IsWindow(hwnd):
         title = win32gui.GetWindowText(hwnd).strip()[:90]
@@ -686,7 +689,7 @@ def get_live_context_header(
     profile = build_user_profile_context(db_path=memory_db_path)
     if profile:
         lines.append(profile)
-    return "\n".join(lines[:4])
+    return "\n".join(lines[:5])
 
 
 def read_highlighted_text(target_hwnd: int | None = None) -> tuple[bool, str]:

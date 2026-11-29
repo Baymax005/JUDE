@@ -20,6 +20,7 @@ _CORE_TOOLS = (
     "navigate_files",
     "google_search",
     "read_active_screen",
+    "take_screenshot",
     "memory_save",
     "memory_recall",
     "memory_delete",

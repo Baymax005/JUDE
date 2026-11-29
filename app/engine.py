@@ -27,6 +27,7 @@ from app.tier1.actions import (
     execute_windows_command,
     find_open_terminal_window,
     get_system_info,
+    navigate_files,
     open_chrome,
     open_target,
     open_terminal,
@@ -35,6 +36,7 @@ from app.tier1.actions import (
     plan_close_hwnd,
     plan_compression,
     plan_windows_command,
+    take_screenshot,
 )
 from app.tier1.memory import (
     delete_memory_by_query,
@@ -220,8 +222,26 @@ _OPEN_APP_RE = re.compile(
     flags=re.IGNORECASE,
 )
 _BARE_TERMINAL_RE = re.compile(
-    r"^(?:(?:(?:hey|hi|hello)\s+)?jude[\s,:-]+)?(?:please\s+|can\s+you\s+)?"
-    r"(?:(?:open|launch|start)\s+(?:a\s+|the\s+|my\s+)?(?:windows\s+)?terminal|terminal)[.?!]*$",
+    r"^(?:(?:(?:hey|hi|hello)\s+)?jude[\s,:-]+)?(?:please\s+|(?:can|could|would)\s+you\s+)?"
+    r"(?:(?:open|launch|start)\s+(?:a\s+|the\s+|my\s+)?(?:windows\s+)?(?:terminal|command\s+prompt|cmd|powershell)|(?:windows\s+)?(?:terminal|command\s+prompt|cmd))[.?!]*$",
+    flags=re.IGNORECASE,
+)
+_DATE_TIME_RE = re.compile(
+    r"(?:\bwhat(?:'s|\s+is)?\s+(?:the\s+)?(?:current\s+|system\s+)?(?:date|time|day)\b"
+    r"|\b(?:check|tell|show|give)(?:\s+me)?\s+(?:the\s+)?(?:current\s+|system\s+)?(?:date|time|day)\b"
+    r"|^(?:(?:hey|hi|hello)\s+)?(?:jude[\s,:-]+)?(?:current\s+|system\s+)?(?:date|time)(?:\s+(?:today|yoday|tody|now|please))?[.?!]*$"
+    r"|\bday\s+to\s+day\b)",
+    flags=re.IGNORECASE,
+)
+_SCREENSHOT_RE = re.compile(
+    r"(?:\btake\s+(?:a\s+)?(?:screen\s*short|screen\s*shot|screenshot|snap(?:shot)?)\b"
+    r"|\bcapture\s+(?:my\s+|the\s+|this\s+)?(?:screen|window)\b"
+    r"|^(?:(?:hey|hi|hello)\s+)?(?:jude[\s,:-]+)?(?:screen\s*short|screen\s*shot|screenshot)[.?!]*$)",
+    flags=re.IGNORECASE,
+)
+_LOCAL_FILE_SEARCH_RE = re.compile(
+    r"^(?:please\s+|(?:can|could|would)\s+you\s+)?(?:search|find|locate|look\s+for)\s+(?:for\s+)?(?:the\s+)?(.+?)\s+"
+    r"(?:in|on|inside)\s+(?:local\s+disk\s+([a-z])|drive\s+([a-z])|([a-z])\s+drive|(downloads|desktop|documents|pictures|videos|music))[.?!]*$",
     flags=re.IGNORECASE,
 )
 _WIN_CTRL_RE = re.compile(
@@ -251,8 +271,8 @@ _SEARCH_LOCAL_SKIP_RE = re.compile(
 )
 _WIN_CMD_DIRECT_RE = re.compile(
     r"^(?:(?:(?:hey|hi|hello)\s+)?jude[\s,:-]+)?(?:please\s+|can\s+you\s+)?"
-    r"(?:(?:open\s+(?:my\s+|the\s+)?(?:cmd|command\s+prompt|terminal)\s+and\s+(?:run|type|execute)\s+(.+?))"
-    r"|(?:(?:run|type|execute)\s+(.+?)\s+(?:in|on|inside)\s+(?:my\s+|the\s+)?(?:cmd|command\s+prompt|terminal)))[.?!]*$",
+    r"(?:(?:open\s+(?:my\s+|the\s+|current\s+|active\s+)?(?:cmd|command\s+prompt|terminal)\s+and\s+(?:run|type|typr|execute|write|enter)\s+(.+?))"
+    r"|(?:(?:run|type|typr|execute|write|enter)\s+(.+?)\s+(?:in|on|inside|into)\s+(?:(?:my|the|this|current|open|active)\s+)*(?:cmd|command\s+prompt|terminal|powershell)))[.?!]*$",
     flags=re.IGNORECASE,
 )
 _OPEN_CMD_AND_RE = re.compile(
@@ -387,6 +407,12 @@ def _match_deterministic_guard(
         return ("READ_SELECTION", "tier1")
     if _SCREEN_QUERY_RE.search(low):
         return ("EXPLAIN_SCREEN", "tier2")
+    if _DATE_TIME_RE.search(stripped) or _DATE_TIME_RE.search(cleaned):
+        return ("SYSTEM_INFO", "tier1")
+    if _SCREENSHOT_RE.search(stripped) or _SCREENSHOT_RE.search(cleaned):
+        return ("TAKE_SCREENSHOT", "tier1")
+    if _LOCAL_FILE_SEARCH_RE.match(stripped) or _LOCAL_FILE_SEARCH_RE.match(cleaned):
+        return ("LOCAL_FILE_SEARCH", "tier1")
     if _NEW_TAB_RE.match(stripped) or _NEW_TAB_RE.match(cleaned):
         return ("OPEN_NEW_TAB", "tier1")
     search_q = _extract_browser_search_query(cleaned)
@@ -498,11 +524,31 @@ class JudeEngine:
                 self._remember_opened_target(msg)
                 log_activity("open_target", text[:120], msg, db_path=self.memory_db_path)
             return msg
+        if intent == "TAKE_SCREENSHOT":
+            mode = "window" if any(w in text.lower() for w in ("window", "active")) else "full"
+            ok, msg = take_screenshot(mode=mode, target_hwnd=target_hwnd)
+            if ok:
+                log_activity("take_screenshot", mode, msg, db_path=self.memory_db_path)
+            return msg
+        if intent == "LOCAL_FILE_SEARCH":
+            stripped = _strip_lead_ins(text) or text
+            m = _LOCAL_FILE_SEARCH_RE.match(stripped) or _LOCAL_FILE_SEARCH_RE.match(text)
+            raw_pat = (m.group(1) if m else "").strip()
+            pat = re.sub(r"\s+(?:folder|files?|director(?:y|ies))$", "", raw_pat, flags=re.IGNORECASE).strip()
+            let = (m.group(2) or m.group(3) or m.group(4) or "").upper() if m else ""
+            alias = (m.group(5) or "").strip() if m else ""
+            search_path = f"{let}:\\" if let else alias
+            if search_path:
+                self._last_dir_path = search_path
+            res_txt = navigate_files(path=search_path, action="find", pattern=pat)
+            log_activity("navigate_files", search_path or "find", pat, db_path=self.memory_db_path)
+            return res_txt
         if intent == "OPEN_TERMINAL_DIRECT":
-            ok, msg = open_terminal("")
+            use_cmd = bool(re.search(r"\b(?:cmd|command\s+prompt)\b", text, flags=re.IGNORECASE))
+            ok, msg = open_terminal("", shell="cmd") if use_cmd else open_terminal("")
             if ok:
                 self._last_opened_target = "terminal"
-                log_activity("open_terminal", "default", msg, db_path=self.memory_db_path)
+                log_activity("open_terminal", "cmd" if use_cmd else "default", msg, db_path=self.memory_db_path)
             return msg
         if intent == "WINDOW_CONTROL_DIRECT":
             stripped = _strip_lead_ins(text) or text

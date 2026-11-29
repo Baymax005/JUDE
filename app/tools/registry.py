@@ -19,6 +19,7 @@ from app.tier1.actions import (
     plan_close_app,
     plan_close_browser_tab,
     plan_windows_command,
+    take_screenshot,
 )
 from app.tier1.memory import (
     delete_memory_by_query,
@@ -321,6 +322,23 @@ AGENT_TOOL_SCHEMAS: list[dict] = [
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "take_screenshot",
+            "description": "Capture a screenshot PNG of the full screen or active external window.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "mode": {
+                        "type": "string",
+                        "enum": ["full", "window"],
+                        "description": "'full' for the full display (default) or 'window' for the active window.",
+                    },
+                },
+            },
+        },
+    },
 ]
 
 _TOOL_BY_NAME: dict[str, dict] = {
@@ -339,6 +357,7 @@ _CORE_TOOLS = (
     "navigate_files",
     "google_search",
     "read_active_screen",
+    "take_screenshot",
     "memory_save",
     "memory_recall",
     "memory_delete",
@@ -664,6 +683,13 @@ def _execute_tool_call(
             "payload": plan,
         }
         return json.dumps({"ok": True, "staged": True}, ensure_ascii=False), spec, sources
+
+    if name == "take_screenshot":
+        mode = str(args.get("mode") or "full")
+        ok, msg = take_screenshot(mode=mode, target_hwnd=target_hwnd)
+        if ok:
+            log_activity("take_screenshot", mode, msg, memory_db_path)
+        return json.dumps({"ok": ok, "message": msg}, ensure_ascii=False), None, sources
 
     return json.dumps({"ok": False, "error": f"Unknown tool: {name}"}), None, sources
 

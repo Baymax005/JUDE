@@ -516,8 +516,8 @@ def test_step2_chrome_file_manager_terminal_minimize_and_colab_artifacts() -> No
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
-    # 5. Locked 20 tool schemas + QLoRA JSONL datasets + Colab notebook structure validation
-    assert len(AGENT_TOOL_SCHEMAS) == 20, len(AGENT_TOOL_SCHEMAS)
+    # 5. Locked 21 tool schemas + QLoRA JSONL datasets + Colab notebook structure validation
+    assert len(AGENT_TOOL_SCHEMAS) == 21, len(AGENT_TOOL_SCHEMAS)
     schema_names = {s["function"]["name"] for s in AGENT_TOOL_SCHEMAS}
     colab_dir = ROOT_DIR / "colab"
     schemas_file = colab_dir / "jude_tool_schemas.json"
@@ -951,6 +951,84 @@ def test_screen_scan_glow_overlay_and_callback() -> None:
     print("[OK] Screen scan glow overlay & clean post-capture callback passed")
 
 
+def test_demo_hardening_date_screenshot_cmd_typo_and_drive_search() -> None:
+    from datetime import datetime
+    from PIL import Image
+
+    from app.engine import JudeEngine
+    from app.tier1 import actions as actions_mod
+    from app.tier2 import screen_reader as sr_mod
+
+    tmp = _make_temp_dir("demo_harden")
+    try:
+        engine = JudeEngine(
+            memory_db_path=tmp / "memory.db",
+            backups_dir=tmp / "backups",
+            feedback_path=tmp / "feedback.jsonl",
+        )
+
+        # 1. Live Windows system date/time accuracy & Live Context clock header
+        cur_year = str(datetime.now().year)
+        for q in ("What is the day to day?", "date yoday", "check date on my system"):
+            r = engine.process(q)
+            assert r.tier_used == "tier1" and cur_year in r.reply and "2023" not in r.reply, (q, r)
+        ctx_hdr = sr_mod.get_live_context_header(memory_db_path=tmp / "memory.db")
+        assert "Current System Date/Time:" in ctx_hdr and cur_year in ctx_hdr, ctx_hdr
+
+        # 2. Built-in screenshot with post-grab glow callback
+        scan_events: list[tuple[tuple[int, int, int, int], str]] = []
+        sr_mod.set_screen_scan_callback(lambda rect, lbl: scan_events.append((rect, lbl)))
+        dummy_shot = Image.new("RGB", (64, 48), color="navy")
+        shots_dir = tmp / "shots"
+        try:
+            with patch("PIL.ImageGrab.grab", return_value=dummy_shot) as mock_grab:
+                def _grab_check(*args, **kwargs):
+                    assert len(scan_events) == 0
+                    return dummy_shot
+
+                mock_grab.side_effect = _grab_check
+                with patch(
+                    "app.engine.take_screenshot",
+                    side_effect=lambda mode="full", target_hwnd=None: actions_mod.take_screenshot(
+                        mode=mode, target_hwnd=target_hwnd, save_dir=shots_dir
+                    ),
+                ):
+                    r_shot = engine.process("take screenshort")
+                    assert r_shot.tier_used == "tier1" and "Saved screenshot to" in r_shot.reply, r_shot
+                    assert len(scan_events) == 1 and "Screenshot" in scan_events[0][1]
+                    assert any(shots_dir.glob("JUDE_Screenshot_*.png"))
+        finally:
+            sr_mod.set_screen_scan_callback(None)
+
+        # 3. Bare Command Prompt + typo-tolerant live terminal command ('typr dir in current cmd')
+        with patch("app.engine.open_terminal", return_value=(True, "Opened Command Prompt at `D:\\Jude`.")) as mock_cmd:
+            r_cmd_open = engine.process("Command Prompt")
+            assert r_cmd_open.tier_used == "tier1" and mock_cmd.called
+            assert mock_cmd.call_args.kwargs.get("shell") == "cmd"
+
+        fake_term = [
+            {"hwnd": 901, "title": r"C:\Windows\System32\cmd.exe", "process": "WindowsTerminal.exe", "class_name": "CASCADIA_HOSTING_WINDOW_CLASS", "pid": 999}
+        ]
+        with patch("app.tier1.actions.list_open_windows", return_value=fake_term):
+            r_typo = engine.process("typr dir in current cmd", target_hwnd=901)
+            assert r_typo.tier_used == "pending" and r_typo.pending is not None, r_typo
+            assert r_typo.pending.kind == "win_cmd"
+            assert r_typo.pending.payload["command"] == "dir"
+            assert r_typo.pending.payload["reuse_terminal_hwnd"] == 901
+
+        # 4. Permission-safe depth-bounded folder search ('search bayzip folder in D drive')
+        fake_drive = tmp / "fake_d"
+        (fake_drive / "Work" / "bayzip").mkdir(parents=True, exist_ok=True)
+        (fake_drive / "venv" / "bayzip_ignored").mkdir(parents=True, exist_ok=True)
+        with patch("app.tier1.actions.resolve_directory_path", return_value=fake_drive):
+            r_find = engine.process("search bayzip folder in D drive")
+            assert r_find.tier_used == "tier1" and "bayzip" in r_find.reply and "venv" not in r_find.reply, r_find
+
+        print("[OK] Demo hardening (live date, screenshot+glow, CMD typo, safe drive search) passed")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def main() -> int:
     configure_d_drive_env()
     assert_no_c_drive_leakage()
@@ -967,6 +1045,7 @@ def main() -> int:
     test_start_menu_live_terminal_chrome_and_deictic_close()
     test_wake_word_browser_screen_ocr_tab_close_and_function_call_tag()
     test_screen_scan_glow_overlay_and_callback()
+    test_demo_hardening_date_screenshot_cmd_typo_and_drive_search()
     print("\nALL J.U.D.E. V2 AGENT TESTS PASSED!")
     return 0
 

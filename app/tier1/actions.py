@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import ctypes
 from ctypes import wintypes
+import fnmatch
 import json
 import os
 import re
@@ -63,7 +64,12 @@ def get_system_info(text: str) -> str:
     q = text.lower()
     now = datetime.now()
 
-    if any(w in q for w in ("what time", "exact time", "clock", "today's date", "today date", "day of the week")):
+    has_hw_kw = any(
+        w in q for w in ("battery", "charging", "plugged", "space", "storage", "disk", "partition", "ram", "memory")
+    )
+    if not has_hw_kw and any(
+        w in q for w in ("time", "clock", "date", "day to day", "what day", "day of", "today", "yoday", "tody")
+    ):
         return f"It is {now.strftime('%I:%M %p')} on {now.strftime('%A, %B %d, %Y')}."
 
     mem = _MemoryStatusEx()
@@ -590,8 +596,8 @@ def resolve_directory_path(path_hint: str) -> Path | None:
     return None
 
 
-def open_terminal(path: str = "", dry_run: bool = False) -> tuple[bool, str]:
-    """Open Windows Terminal (or PowerShell fallback) at the requested or default directory."""
+def open_terminal(path: str = "", dry_run: bool = False, shell: str = "") -> tuple[bool, str]:
+    """Open Windows Terminal / Command Prompt (or PowerShell fallback) at the requested or default directory."""
     raw_path = (path or "").strip()
     resolved = resolve_directory_path(raw_path) if raw_path else ROOT_DIR
     fell_back = False
@@ -599,18 +605,75 @@ def open_terminal(path: str = "", dry_run: bool = False) -> tuple[bool, str]:
         resolved = ROOT_DIR
         fell_back = bool(raw_path)
 
+    use_cmd = (shell or "").strip().lower() == "cmd"
     if not dry_run:
         wt_exe = shutil.which("wt.exe") or shutil.which("wt")
         if wt_exe:
-            subprocess.Popen([wt_exe, "-d", str(resolved)], shell=False)
+            cmd_args = [wt_exe, "-d", str(resolved), "cmd"] if use_cmd else [wt_exe, "-d", str(resolved)]
+            subprocess.Popen(cmd_args, shell=False)
+        elif use_cmd:
+            subprocess.Popen(
+                ["cmd.exe"],
+                cwd=str(resolved),
+                creationflags=getattr(subprocess, "CREATE_NEW_CONSOLE", 0),
+                shell=False,
+            )
         else:
             subprocess.Popen(
                 ["powershell.exe", "-NoExit", "-Command", f"Set-Location -LiteralPath '{resolved}'"],
                 shell=False,
             )
+    label = "Command Prompt" if use_cmd else "terminal"
     if fell_back:
-        return True, f"Path `{raw_path}` was not found; opened terminal at default folder `{resolved}`."
-    return True, f"Opened terminal at `{resolved}`."
+        return True, f"Path `{raw_path}` was not found; opened {label} at default folder `{resolved}`."
+    return True, f"Opened {label} at `{resolved}`."
+
+
+def take_screenshot(
+    mode: str = "full",
+    target_hwnd: int | None = None,
+    save_dir: Path | None = None,
+    dry_run: bool = False,
+) -> tuple[bool, str]:
+    """Capture a screenshot of the screen or active external window, flash scan glow, and save PNG."""
+    win_mode = (mode or "full").strip().lower() == "window"
+    if win_mode and target_hwnd and win32gui.IsWindow(target_hwnd):
+        l, t, r, b = win32gui.GetWindowRect(target_hwnd)
+        if r <= l or b <= t:
+            win_mode = False
+        else:
+            bbox = (int(l), int(t), int(r), int(b))
+    if not win_mode:
+        user32 = ctypes.windll.user32
+        w = int(user32.GetSystemMetrics(0)) or 1920
+        h = int(user32.GetSystemMetrics(1)) or 1080
+        bbox = (0, 0, w, h)
+
+    if dry_run:
+        return True, "[Dry-run] Would capture screenshot."
+
+    from PIL import ImageGrab
+    from app.tier2.screen_reader import _notify_screen_scan
+
+    shot = ImageGrab.grab(bbox=bbox, all_screens=win_mode)
+    _notify_screen_scan(bbox, "Screenshot saved")
+
+    fname = f"JUDE_Screenshot_{datetime.now().strftime('%Y%m%d_%H%M%S')}.png"
+    candidate_dirs = [save_dir] if save_dir is not None else [
+        Path.home() / "Pictures" / "Screenshots",
+        ROOT_DIR / "backups" / "screenshots",
+    ]
+    for folder in candidate_dirs:
+        if folder is None:
+            continue
+        try:
+            folder.mkdir(parents=True, exist_ok=True)
+            out_path = folder / fname
+            shot.save(str(out_path), format="PNG")
+            return True, f"Saved screenshot to `{out_path}`."
+        except OSError:
+            continue
+    return False, "Could not save screenshot to Pictures or backups folder."
 
 
 def control_window(
@@ -1078,19 +1141,45 @@ def navigate_files(
         return f"Opened `{target}` in File Explorer."
 
     if act == "find":
-        pat = pattern.strip() or "*"
-        if "*" not in pat and "?" not in pat:
-            pat = f"*{pat}*"
+        raw_pat = pattern.strip() or "*"
+        low_pat = raw_pat.lower()
+        glob_pat = low_pat if ("*" in low_pat or "?" in low_pat) else f"*{low_pat}*"
+        skip_dirs = {
+            "$recycle.bin",
+            "system volume information",
+            "windows",
+            "venv",
+            ".git",
+            "node_modules",
+            "__pycache__",
+        }
         hits: list[str] = []
+        base_parts = len(target.resolve().parts)
         try:
-            for item in target.rglob(pat):
-                hits.append(str(item))
+            for root_str, dirs, files in os.walk(str(target), topdown=True, onerror=lambda _e: None):
+                root_path = Path(root_str)
+                depth = len(root_path.parts) - base_parts
+                dirs[:] = sorted(d for d in dirs if d.lower() not in skip_dirs)
+                for dname in dirs:
+                    if low_pat in dname.lower() or fnmatch.fnmatch(dname.lower(), glob_pat):
+                        hits.append(f"[DIR] {root_path / dname}")
+                        if len(hits) >= 25:
+                            break
                 if len(hits) >= 25:
                     break
+                for fname in sorted(files):
+                    if low_pat in fname.lower() or fnmatch.fnmatch(fname.lower(), glob_pat):
+                        hits.append(str(root_path / fname))
+                        if len(hits) >= 25:
+                            break
+                if len(hits) >= 25:
+                    break
+                if depth >= 4:
+                    dirs[:] = []
         except Exception as exc:
             return f"Search failed in `{target}`: {exc}"
         if not hits:
-            return f"No files matching `{pat}` inside `{target}`."
+            return f"No files or folders matching `{raw_pat}` inside `{target}`."
         return f"Matches in `{target}` ({len(hits)} shown):\n" + "\n".join(f"- {h}" for h in hits)
 
     entries: list[str] = []

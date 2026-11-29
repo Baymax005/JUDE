@@ -416,5 +416,25 @@
         }
       }
     }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "take_screenshot",
+      "description": "Capture a screenshot PNG of the full screen or active external window.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "mode": {
+            "type": "string",
+            "enum": [
+              "full",
+              "window"
+            ],
+            "description": "'full' for the full display (default) or 'window' for the active window."
+          }
+        }
+      }
+    }
   }
 ]

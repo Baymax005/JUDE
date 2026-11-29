@@ -12,7 +12,7 @@
 | Tier | Engine | Role | Latency Target |
 | :--- | :--- | :--- | :--- |
 | **Tier 1 (System 1 — Fast Reflex)** | Fine-tuned `distilbert-base-uncased` (INT8 ONNX via `onnxruntime`) + deterministic Python handlers | Classifies intent locally and executes high-confidence (`>= 0.88`) fast commands directly (`SAVE_MEMORY`, `RECALL_MEMORY`, `OPEN_TARGET`, `COMPRESS_FILES`, `SYSTEM_INFO`, instant window/terminal control) | ~6–10 ms on CPU |
-| **Tier 2 (System 2 — Tool-Calling Agent)** | Custom QLoRA fine-tuned **`J.U.D.E.-3B`** (`Qwen2.5-3B-Instruct` base, `r=16`, `Q4_K_M` GGUF, `num_ctx=4096`) in local Ollama (`keep_alive="3m"`) | Handles all 18 Windows 11 + VMware Linux tools (Word COM read/create/edit, Chrome profiles, terminal, Explorer, UI inspection with password masking, VMware WinRT OCR & SSH), habit learning, and honest out-of-scope refusals | ~1–4 s local |
+| **Tier 2 (System 2 — Tool-Calling Agent)** | Custom QLoRA fine-tuned **`J.U.D.E.-3B`** (`Qwen2.5-3B-Instruct` base, `r=16`, `Q4_K_M` GGUF, `num_ctx=4096`) in local Ollama (`keep_alive="3m"`) | Handles all 21 Windows 11 + VMware Linux tools (Word COM read/create/edit, Chrome search/profiles/tabs, live terminal typing, screenshots, local file search, UI inspection with password masking, VMware WinRT OCR & SSH), habit learning, and honest out-of-scope refusals | ~1–4 s local |
 
 ### Confidence Gate & Silent Escalation
 Tier 1 calibrated softmax probabilities drive a non-intrusive routing gate configured in [`app/config.py`](app/config.py):
@@ -162,9 +162,9 @@ All classification metrics below were measured on the held-out stratified **10% 
 
 ## Floating J.U.D.E. Desktop Widget & Safety Controls
 
-- **Pure PySide6 `QPainter` Avatar (`0 MB` external images):** Renders a HiDPI glossy porcelain-white capsule head (`●—●`) with periodic eye blinking, smooth floating bob, and color-coded status ring (`IDLE` cyan, `Listening` teal, `Tier 1` emerald, `Tier 2` violet rotating arc, `Confirm` amber, `Speaking` sky-blue, `Error` red).
-- **Hands-Free Voice & Offline Neural TTS:** Local `faster-whisper` (`small.en` INT8) listens on-device with echo suppression while J.U.D.E. speaks via **100% offline Piper ONNX neural TTS** (with Win32 SAPI5 fallback). Click J.U.D.E. to expand/collapse the 2-row chat HUD, drag to reposition anywhere on screen, or manage memories & learned habits in the 2-tab **Memory Manager**.
-- **Safety-by-Design Confirmation Gate:** File compression (`COMPRESS_FILES`), Word document creation/edits (with editable preview + `.undo.txt` snapshots saved to `backups/`), closing windows (`CLOSE_APP` allowing File Explorer folder windows only), and `sudo`/modifying VMware Linux SSH commands pause for explicit confirmation before executing.
+- **Pure PySide6 `QPainter` Avatar & Screen-Scan Overlay (`0 MB` external images):** Renders a HiDPI glossy porcelain-white capsule head (`●—●`) with periodic eye blinking, smooth floating bob, color-coded status ring (`IDLE` cyan, `Listening` teal, `Tier 1` emerald, `Tier 2` violet rotating arc, `Confirm` amber, `Speaking` sky-blue, `Error` red), and a click-through animated cyan-violet scan glow border highlighting inspected screen viewports or screenshots.
+- **Hands-Free Wake-Word Voice & Offline Neural TTS:** Local `faster-whisper` (`small.en` INT8) listens on-device in **Wake-Word Mode** (`Wake: Jude` with a 12s follow-up window to ignore ambient conversation) and echo suppression while J.U.D.E. speaks via **100% offline Piper ONNX neural TTS** (with Win32 SAPI5 fallback). Click J.U.D.E. to expand/collapse the 2-row chat HUD, drag to reposition anywhere on screen, or manage memories & learned habits in the 2-tab **Memory Manager**.
+- **Safety-by-Design Confirmation Gate:** File compression (`COMPRESS_FILES`), Word document creation/edits (with editable preview + `.undo.txt` snapshots saved to `backups/`), closing windows or specific browser tabs (`CLOSE_APP` / `CLOSE_TAB`), editable Windows CMD / live terminal commands (`RUN_WIN_CMD`), and `sudo`/modifying VMware Linux SSH commands pause for explicit confirmation before executing.
 
 ---
 
