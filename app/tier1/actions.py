@@ -799,12 +799,31 @@ def plan_close_app(target: str) -> dict:
     else:
         aliases = {
             "word": ("winword", "word"),
+            "microsoft word": ("winword", "word"),
             "excel": ("excel",),
+            "microsoft excel": ("excel",),
             "powerpoint": ("powerpnt", "powerpoint"),
             "chrome": ("chrome",),
+            "google chrome": ("chrome",),
             "whatsapp": ("whatsapp",),
             "edge": ("msedge", "edge"),
+            "microsoft edge": ("msedge", "edge"),
             "terminal": ("windowsterminal", "wt", "powershell", "cmd"),
+            "windows terminal": ("windowsterminal", "wt"),
+            "cmd": ("cmd", "command prompt", "windowsterminal"),
+            "command prompt": ("cmd", "command prompt", "windowsterminal"),
+            "powershell": ("powershell", "pwsh", "windowsterminal"),
+            "vs code": ("code", "visual studio code"),
+            "vscode": ("code", "visual studio code"),
+            "visual studio code": ("code", "visual studio code"),
+            "calc": ("calculator", "calculatorapp"),
+            "calculator": ("calculator", "calculatorapp"),
+            "notepad": ("notepad",),
+            "notepad++": ("notepad++",),
+            "paint": ("mspaint", "paint"),
+            "settings": ("systemsettings", "settings"),
+            "task manager": ("taskmgr", "task manager"),
+            "vmware": ("vmware",),
         }
         tokens = aliases.get(q, (q,))
         matches = [
@@ -862,6 +881,15 @@ def plan_close_hwnd(hwnd: int) -> dict:
     }
 
 
+def _is_powershell_window(title: str, process: str = "") -> bool:
+    """Return True when the target terminal window is running PowerShell/pwsh."""
+    proc = (process or "").lower()
+    if proc in {"powershell.exe", "pwsh.exe"}:
+        return True
+    low_t = (title or "").lower()
+    return "powershell" in low_t and "cmd.exe" not in low_t and "command prompt" not in low_t
+
+
 def _is_terminal_window(win: dict) -> bool:
     proc = str(win.get("process") or "").lower()
     cls = str(win.get("class_name") or "")
@@ -879,6 +907,16 @@ def find_open_terminal_window(target_hwnd: int | None = None) -> dict | None:
         if _is_terminal_window(w):
             return w
     return None
+
+
+def is_terminal_hwnd(hwnd: int | None) -> bool:
+    """Return True if hwnd corresponds to a visible Windows Terminal/CMD/PowerShell window."""
+    if not hwnd:
+        return False
+    for w in list_open_windows():
+        if int(w.get("hwnd") or 0) == int(hwnd):
+            return _is_terminal_window(w)
+    return False
 
 
 def _focus_hwnd_force(hwnd: int) -> None:
@@ -1374,6 +1412,7 @@ def plan_windows_command(
         "open_visible_cmd": visible,
         "reuse_terminal_hwnd": int(term_win["hwnd"]) if (visible and term_win is not None) else 0,
         "reuse_terminal_title": str(term_win["title"]) if (visible and term_win is not None) else "",
+        "reuse_terminal_process": str(term_win.get("process") or "") if (visible and term_win is not None) else "",
     }
 
 
@@ -1403,8 +1442,36 @@ def execute_windows_command(
 
         if reuse_hwnd:
             live_cmd = cmd
+            term_title = str(payload.get("reuse_terminal_title") or "")
+            if not term_title and win32gui.IsWindow(reuse_hwnd):
+                term_title = win32gui.GetWindowText(reuse_hwnd) or ""
+            term_proc = str(payload.get("reuse_terminal_process") or "")
+            is_ps = _is_powershell_window(term_title, term_proc)
+
             if payload.get("explicit_cwd") and cwd and cwd.lower() not in cmd.lower():
-                live_cmd = f'cd /d "{cwd}" && {cmd}'
+                if is_ps:
+                    live_cmd = f'Set-Location -LiteralPath "{cwd}"; {cmd}'
+                else:
+                    live_cmd = f'cd /d "{cwd}" && {cmd}'
+            elif is_ps:
+                cd_m = re.match(
+                    r"^cd\s+(?:/d\s+)?(\"[^\"]+\"|[^\s&;]+)(?:\s*&&\s*(.+))?$",
+                    live_cmd,
+                    flags=re.IGNORECASE,
+                )
+                if cd_m:
+                    target_dir = cd_m.group(1).strip().strip('"')
+                    rest_cmd = (cd_m.group(2) or "").strip()
+                    live_cmd = (
+                        f'Set-Location -LiteralPath "{target_dir}"; {rest_cmd}'
+                        if rest_cmd
+                        else f'Set-Location -LiteralPath "{target_dir}"'
+                    )
+            else:
+                cd_plain = re.match(r"^cd\s+([A-Za-z]:\\.*)$", live_cmd, flags=re.IGNORECASE)
+                if cd_plain:
+                    live_cmd = f"cd /d {cd_plain.group(1)}"
+
             if dry_run:
                 return f"[Dry-run] Would type `{live_cmd}` into open terminal (hwnd={reuse_hwnd})."
             ok, msg = type_into_terminal_window(reuse_hwnd, live_cmd)

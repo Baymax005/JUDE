@@ -113,7 +113,7 @@ def _preprocess_audio(clip: np.ndarray, sample_rate: int = 16000) -> tuple[np.nd
 def _is_prompt_echo(text: str) -> bool:
     """Detect prompt/hotword echoes or repetitive Whisper loops when no command was spoken."""
     words = [w for w in re.sub(r"[^\w\s]", " ", text.lower()).split() if w]
-    if not words:
+    if len(words) < 3:
         return False
     if len(words) >= 4 and (len(set(words)) / len(words)) < 0.45:
         return True
@@ -135,7 +135,19 @@ def normalize_wake_word(text: str) -> str:
         text,
         flags=re.IGNORECASE,
     )
-    fixed = re.sub(r"^(?:dude|jood|jute|judd)\b", "Jude", fixed, flags=re.IGNORECASE)
+    fixed = re.sub(r"^(?:dude|jood|jute|judd|june|jewel|judi)\b", "Jude", fixed, flags=re.IGNORECASE)
+    fixed = re.sub(
+        r"^(?:uber|over)\s+(terminal|cmd|command\s+prompt|notepad|chrome|word|calculator|paint|whatsapp|file\s+manager|explorer)\b",
+        r"Open \1",
+        fixed,
+        flags=re.IGNORECASE,
+    )
+    fixed = re.sub(
+        r"\b(open|launch|in\s+that|inside\s+that|in\s+the|inside\s+the|my)\s+notebook\b",
+        r"\1 Notepad",
+        fixed,
+        flags=re.IGNORECASE,
+    )
     fixed = re.sub(r"\b(?:wordset|word\s+set|watts\s*app|what['’]s\s+app)\b", "WhatsApp", fixed, flags=re.IGNORECASE)
     fixed = re.sub(
         r"\b(open|launch|start|close|focus)\s+(?:word\s+app|word\s*,\s*sir|word\s+sir|what\s+app|concept)\b",
@@ -158,7 +170,7 @@ class VoiceListener(QObject):
         self,
         enabled: bool | None = None,
         echo_guard_fn: Callable[[], bool] | None = None,
-        wake_word_only: bool = True,
+        wake_word_only: bool = False,
         parent: QObject | None = None,
     ) -> None:
         super().__init__(parent)
@@ -303,8 +315,8 @@ class VoiceListener(QObject):
                             else:
                                 silence_frames = 0
 
-                            # Stop after ~1.5s silence (15 frames) or 14s max (140 frames)
-                            if silence_frames >= 15 or len(frames) >= 140:
+                            # Stop after ~1.0s silence (10 frames) or 14s max (140 frames)
+                            if silence_frames >= 10 or len(frames) >= 140:
                                 clip = np.concatenate(frames)
                                 in_speech = False
                                 speech_hits = 0
@@ -376,7 +388,7 @@ class VoiceListener(QObject):
         low_text = full_text.lower()
         if low_text in _HALLUCINATION_PHRASES and (peak_rms < 0.025 or mean_lp < -0.55):
             return ""
-        if len(full_text.split()) <= 2 and mean_lp < -0.80:
+        if len(full_text.split()) <= 2 and not contains_wake_word(full_text) and mean_lp < -1.15:
             return ""
 
         return normalize_wake_word(full_text)

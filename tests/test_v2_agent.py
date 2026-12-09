@@ -1029,6 +1029,279 @@ def test_demo_hardening_date_screenshot_cmd_typo_and_drive_search() -> None:
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def test_pre_demo_polish_notepad_aliases_ps_and_speed() -> None:
+    from PySide6.QtWidgets import QApplication
+
+    from app.config import OLLAMA_KEEP_ALIVE, OLLAMA_NUM_CTX
+    from app.engine import JudeEngine
+    from app.tier1 import actions as actions_mod
+    from app.tier2.notepad_editor import execute_notepad_action, prepare_notepad_write
+    from app.tier2.ollama_client import JUDE_SYSTEM_PROMPT
+    from app.tools.registry import run_agent_turn
+    from app.ui.confirm_dialog import ConfirmationDialog
+
+    # 1. Config defaults tuned for 4 GB VRAM + warm session
+    assert OLLAMA_NUM_CTX == 2048, OLLAMA_NUM_CTX
+    assert OLLAMA_KEEP_ALIVE == "15m", OLLAMA_KEEP_ALIVE
+
+    # 2. Static system prompt prefix preserved for Ollama KV-cache reuse
+    captured_msgs: list[list[dict]] = []
+
+    class _CacheCheckOllama:
+        def get_history(self) -> list[dict]:
+            return []
+
+        def record_turn(self, u: str, a: str) -> None:
+            pass
+
+        def chat_with_tools(self, messages, tools, temperature=0.2, max_tokens=360):
+            captured_msgs.append(messages)
+            return {"ok": True, "message": {"role": "assistant", "content": "OK"}, "error": ""}
+
+        def chat(self, prompt, temperature=0.25, max_tokens=360, use_history=True):
+            return "Formal revised notepad text."
+
+    tmp = _make_temp_dir("pre_demo_polish")
+    try:
+        run_agent_turn(
+            user_text="List windows",
+            ollama=_CacheCheckOllama(),
+            memory_db_path=tmp / "memory.db",
+            backups_dir=tmp / "backups",
+        )
+        assert captured_msgs and captured_msgs[0][0]["content"] == JUDE_SYSTEM_PROMPT
+        assert "[Live Context]" in captured_msgs[0][-1]["content"]
+
+        # 3. Close aliases resolve short names cleanly
+        fake_windows = [
+            {"hwnd": 11, "title": "main.py - Visual Studio Code", "process": "Code.exe", "class_name": "Chrome_WidgetWin_1", "pid": 1001},
+            {"hwnd": 12, "title": "Calculator", "process": "CalculatorApp.exe", "class_name": "ApplicationFrameWindow", "pid": 1002},
+            {"hwnd": 13, "title": "Command Prompt", "process": "cmd.exe", "class_name": "ConsoleWindowClass", "pid": 1003},
+            {"hwnd": 14, "title": "Untitled - Notepad", "process": "notepad.exe", "class_name": "Notepad", "pid": 1004},
+            {"hwnd": 15, "title": "Untitled - Paint", "process": "mspaint.exe", "class_name": "MSPaintApp", "pid": 1005},
+        ]
+        with patch("app.tier1.actions.list_open_windows", return_value=fake_windows):
+            assert actions_mod.plan_close_app("vs code")["hwnd"] == 11
+            assert actions_mod.plan_close_app("calc")["hwnd"] == 12
+            assert actions_mod.plan_close_app("cmd")["hwnd"] == 13
+            assert actions_mod.plan_close_app("command prompt")["hwnd"] == 13
+            assert actions_mod.plan_close_app("notepad")["hwnd"] == 14
+            assert actions_mod.plan_close_app("paint")["hwnd"] == 15
+
+        # 4. Live terminal typing uses PowerShell Set-Location vs CMD cd /d
+        with patch("app.tier1.actions.type_into_terminal_window", return_value=(True, "ok")) as mock_type:
+            actions_mod.execute_windows_command(
+                {
+                    "command": "dir",
+                    "cwd": "D:\\Jude",
+                    "explicit_cwd": True,
+                    "open_visible_cmd": True,
+                    "reuse_terminal_hwnd": 901,
+                    "reuse_terminal_title": "Windows PowerShell",
+                    "reuse_terminal_process": "powershell.exe",
+                },
+                dry_run=True,
+            )
+            ps_out = actions_mod.execute_windows_command(
+                {
+                    "command": "dir",
+                    "cwd": "D:\\Jude",
+                    "explicit_cwd": True,
+                    "open_visible_cmd": True,
+                    "reuse_terminal_hwnd": 901,
+                    "reuse_terminal_title": "Windows PowerShell",
+                    "reuse_terminal_process": "powershell.exe",
+                },
+                dry_run=True,
+            )
+            assert 'Set-Location -LiteralPath "D:\\Jude"; dir' in ps_out, ps_out
+            cmd_out = actions_mod.execute_windows_command(
+                {
+                    "command": "dir",
+                    "cwd": "D:\\Jude",
+                    "explicit_cwd": True,
+                    "open_visible_cmd": True,
+                    "reuse_terminal_hwnd": 902,
+                    "reuse_terminal_title": r"C:\Windows\System32\cmd.exe",
+                    "reuse_terminal_process": "WindowsTerminal.exe",
+                },
+                dry_run=True,
+            )
+            assert 'cd /d "D:\\Jude" && dir' in cmd_out, cmd_out
+            assert not mock_type.called
+
+        # 5. Notepad routing: plain Open Notepad -> Tier 1; write/edit -> PendingConfirmation + safe files/backups
+        engine = JudeEngine(
+            memory_db_path=tmp / "memory.db",
+            backups_dir=tmp / "backups",
+            feedback_path=tmp / "feedback.jsonl",
+            ollama=_CacheCheckOllama(),
+        )
+        with patch("app.engine.open_target", return_value=(True, "Launched Notepad.")):
+            res_open_np = engine.process("Open Notepad")
+            assert res_open_np.tier_used == "tier1" and "Notepad" in res_open_np.reply, res_open_np
+
+        with patch("app.tier2.notepad_editor.find_open_notepad_window", return_value=None), patch(
+            "app.tier2.notepad_editor._resolve_unique_txt_path", return_value=tmp / "JUDE_Note.txt"
+        ):
+            res_write = engine.process("Open Notepad and write Hello teacher")
+            assert res_write.tier_used == "pending" and res_write.pending is not None, res_write
+            assert res_write.pending.kind == "notepad_write"
+            assert res_write.pending.after_text == "Hello teacher"
+
+            app = QApplication.instance() or QApplication([])
+            dlg = ConfirmationDialog(res_write.pending)
+            assert dlg.edited_after_text() == "Hello teacher"
+            dlg.close()
+
+            res_write.pending.payload["dry_run"] = False
+            with patch("app.tier2.notepad_editor.subprocess.Popen"):
+                done_w = engine.confirm_pending(res_write.pending.id, edited_after_text="Hello teacher v2")
+                assert (tmp / "JUDE_Note.txt").read_text(encoding="utf-8") == "Hello teacher v2"
+                assert "Created Notepad file" in done_w.reply
+
+        # Second write with same path must auto-increment instead of overwriting
+        prep2 = prepare_notepad_write("Create a notepad file and write Second note", _CacheCheckOllama(), save_path=str(tmp))
+        msg2 = execute_notepad_action(prep2, open_after=False)
+        assert "JUDE_Note_1.txt" in msg2 and (tmp / "JUDE_Note_1.txt").exists(), msg2
+
+        with patch("app.tier2.notepad_editor.find_open_notepad_window", return_value={"hwnd": 14, "title": "Untitled - Notepad", "process": "notepad.exe"}), patch(
+            "app.tier2.notepad_editor.read_open_notepad_text", return_value="rough draft note"
+        ):
+            res_edit = engine.process("Rewrite my notepad to sound formal")
+            assert res_edit.tier_used == "pending" and res_edit.pending is not None, res_edit
+            assert res_edit.pending.kind == "notepad_edit"
+            assert res_edit.pending.before_text == "rough draft note"
+            assert res_edit.pending.after_text == "Formal revised notepad text."
+            res_edit.pending.payload["dry_run"] = True
+            done_e = engine.confirm_pending(res_edit.pending.id)
+            assert "Dry-run" in done_e.reply and list((tmp / "backups").glob("*.undo.txt")), done_e
+
+        print("[OK] Pre-demo polish (Tier 2 cache/ctx, close aliases, PowerShell CMD, Notepad write/edit) passed")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_live_session_fixes_voice_notepad_terminal_search() -> None:
+    from app.engine import JudeEngine, _extract_browser_search_query
+    from app.tier1 import actions as actions_mod
+    from app.tier1.memory import save_memory
+    from app.tools.registry import _extract_tool_calls, run_agent_turn
+    from app.voice.listener import VoiceListener, _is_prompt_echo, normalize_wake_word
+
+    # 1. Voice listener defaults to Listen: All; short wake phrases are never dropped; 'Uber Terminal' normalizes
+    vl = VoiceListener(enabled=False)
+    assert vl.wake_word_only is False
+    assert _is_prompt_echo("Jude") is False
+    assert _is_prompt_echo("Hello Jude") is False
+    assert _is_prompt_echo("Jude, WhatsApp, Chrome, Microsoft Word.") is True
+    assert normalize_wake_word("Uber Terminal") == "Open terminal" or normalize_wake_word("Uber Terminal") == "Open Terminal"
+    assert normalize_wake_word("Name in that notebook") == "Name in that Notepad"
+
+    # 2. Bare <tool>...</tool> tags parsed and malformed <tool>...</tool> stripped
+    calls = _extract_tool_calls({"content": '<tool>\n{"name": "memory_recall", "arguments": {"query": "test"}}\n</tool>'})
+    assert calls == [("memory_recall", {"query": "test"})], calls
+
+    tmp = _make_temp_dir("live_session_fixes")
+    try:
+        class _MalformedToolTagOllama:
+            def get_history(self) -> list[dict]:
+                return []
+
+            def record_turn(self, u: str, a: str) -> None:
+                pass
+
+            def chat_with_tools(self, messages, tools, temperature=0.2, max_tokens=360):
+                return {
+                    "ok": True,
+                    "message": {
+                        "role": "assistant",
+                        "content": '<tool>\n{"name": "bad"\n</tool> Checking memory.',
+                    },
+                    "error": "",
+                }
+
+        turn = run_agent_turn(
+            user_text="Let's keep on the",
+            ollama=_MalformedToolTagOllama(),
+            memory_db_path=tmp / "memory.db",
+            backups_dir=tmp / "backups",
+        )
+        assert "<tool>" not in turn["reply"] and "Checking memory." in turn["reply"], turn
+
+        # 3. Notepad active-window deictic writes + personal memory resolution ('Muhammad Ali')
+        save_memory("My name is Muhammad Ali", db_path=tmp / "memory.db")
+        engine = JudeEngine(
+            memory_db_path=tmp / "memory.db",
+            backups_dir=tmp / "backups",
+            feedback_path=tmp / "feedback.jsonl",
+        )
+        fake_notepad_wins = [
+            {"hwnd": 404, "title": "Untitled - Notepad", "process": "notepad.exe", "class_name": "Notepad", "pid": 4004}
+        ]
+        with patch("app.tier1.actions.list_open_windows", return_value=fake_notepad_wins), patch(
+            "app.tier2.notepad_editor.list_open_windows", return_value=fake_notepad_wins
+        ):
+            r_here = engine.process("write my name in here", target_hwnd=404)
+            assert r_here.tier_used == "pending" and r_here.pending is not None, r_here
+            assert r_here.pending.kind == "notepad_write"
+            assert r_here.pending.after_text == "Muhammad Ali", r_here.pending
+
+            r_there = engine.process("soo add the name there \\", target_hwnd=404)
+            assert r_there.tier_used == "pending" and r_there.pending is not None, r_there
+            assert r_there.pending.kind == "notepad_write"
+            assert r_there.pending.after_text == "Muhammad Ali", r_there.pending
+
+        # Clarification follow-up ('write my name' -> 'no inside notepad') even when Notepad wasn't focused first
+        with patch("app.tier1.actions.list_open_windows", return_value=fake_notepad_wins), patch(
+            "app.tier2.notepad_editor.list_open_windows", return_value=fake_notepad_wins
+        ):
+            engine._last_user_text = "write my name"
+            r_clarify = engine.process("no inside notepad", target_hwnd=999)
+            assert r_clarify.tier_used == "pending" and r_clarify.pending is not None, r_clarify
+            assert r_clarify.pending.kind == "notepad_write"
+            assert r_clarify.pending.after_text == "Muhammad Ali", r_clarify.pending
+
+        # 4. Live PowerShell & CMD terminal 'Go to directory C' + 'Show me the current folder inside this'
+        fake_ps_wins = [
+            {"hwnd": 905, "title": "Windows PowerShell", "process": "WindowsTerminal.exe", "class_name": "CASCADIA_HOSTING_WINDOW_CLASS", "pid": 9005}
+        ]
+        with patch("app.tier1.actions.list_open_windows", return_value=fake_ps_wins):
+            r_cd = engine.process("Go to directory C", target_hwnd=905)
+            assert r_cd.tier_used == "pending" and r_cd.pending is not None, r_cd
+            assert r_cd.pending.kind == "win_cmd"
+            r_cd.pending.payload["dry_run"] = True
+            ps_cd_out = engine.confirm_pending(r_cd.pending.id)
+            assert 'Set-Location -LiteralPath "C:\\"' in ps_cd_out.reply, ps_cd_out
+
+            # Verify CMD window keeps cd /d
+            cmd_cd_out = actions_mod.execute_windows_command(
+                {
+                    "command": "cd C:\\",
+                    "cwd": "D:\\Jude",
+                    "explicit_cwd": False,
+                    "open_visible_cmd": True,
+                    "reuse_terminal_hwnd": 906,
+                    "reuse_terminal_title": r"C:\Windows\System32\cmd.exe",
+                    "reuse_terminal_process": "cmd.exe",
+                },
+                dry_run=True,
+            )
+            assert "cd /d C:\\" in cmd_cd_out, cmd_cd_out
+
+            r_dir = engine.process("Show me the current folder inside this", target_hwnd=905)
+            assert r_dir.tier_used == "pending" and r_dir.pending is not None, r_dir
+            assert r_dir.pending.kind == "win_cmd" and r_dir.pending.payload["command"] == "dir", r_dir.pending
+
+        # 5. Google Search query cleanup strips 'on google and find me the'
+        assert _extract_browser_search_query("search on google and find me the latest py version") == "latest py version"
+        assert _extract_browser_search_query("Can you search GitHub?") == "GitHub"
+
+        print("[OK] Live session fixes (voice, <tool> tags, Notepad memory, PS/CMD terminal, Google search) passed")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def main() -> int:
     configure_d_drive_env()
     assert_no_c_drive_leakage()
@@ -1046,6 +1319,8 @@ def main() -> int:
     test_wake_word_browser_screen_ocr_tab_close_and_function_call_tag()
     test_screen_scan_glow_overlay_and_callback()
     test_demo_hardening_date_screenshot_cmd_typo_and_drive_search()
+    test_pre_demo_polish_notepad_aliases_ps_and_speed()
+    test_live_session_fixes_voice_notepad_terminal_search()
     print("\nALL J.U.D.E. V2 AGENT TESTS PASSED!")
     return 0
 

@@ -27,6 +27,7 @@ from app.tier1.actions import (
     execute_windows_command,
     find_open_terminal_window,
     get_system_info,
+    is_terminal_hwnd,
     navigate_files,
     open_chrome,
     open_target,
@@ -45,6 +46,7 @@ from app.tier1.memory import (
     recall_memory,
     save_memory,
 )
+from app.tier2.notepad_editor import execute_notepad_action, is_notepad_hwnd, prepare_notepad_write
 from app.tier2.ollama_client import OllamaClient
 from app.tier2.screen_reader import explain_screen, read_highlighted_text
 from app.tier2.word_editor import apply_word_edit, execute_word_create, prepare_word_edit
@@ -57,7 +59,7 @@ class PendingConfirmation:
     """Action awaiting explicit user confirmation before executing."""
 
     id: str
-    kind: str  # "compress", "word_edit", "word_create", "close_app", "close_tab", "vmware_cmd", or "win_cmd"
+    kind: str  # "compress", "word_edit", "word_create", "notepad_write", "notepad_edit", "close_app", "close_tab", "vmware_cmd", or "win_cmd"
     title: str
     summary: str
     intent: str
@@ -291,6 +293,20 @@ _SHOW_DIR_ACTIVE_TERM_RE = re.compile(
     r"^(?:please\s+|(?:can|could|would)\s+you\s+)?(?:show(?:\s+me)?|list)\s+(?:the\s+)?(?:dir|dirs|director(?:y|ies)|files)\s+(?:in|of|on)\s+(?:drive\s+([a-z])|([a-z])\s+drive)[.?!]*$",
     flags=re.IGNORECASE,
 )
+_TERM_CD_RE = re.compile(
+    r"^(?:please\s+|(?:can|could|would)\s+you\s+)?(?:go\s+to|cd(?:\s+to)?|change\s+(?:dir(?:ectory)?|folder)\s+to|switch\s+to)\s+"
+    r"(?:(?:directory|dir|folder|drive|local\s+disk)\s+([a-z])|([a-z])\s+drive|([a-z]:\\[^\n]*))[.?!]*$",
+    flags=re.IGNORECASE,
+)
+_TERM_DIR_HERE_RE = re.compile(
+    r"^(?:please\s+|(?:can|could|would)\s+you\s+)?(?:(?:show(?:\s+me)?|list)\s+(?:the\s+)?(?:current\s+)?(?:folder|dir|directory|directories|files)"
+    r"(?:\s+(?:inside\s+this|in\s+here|here|inside))?|(?:run|type)\s+dir|what(?:'s|\s+is)\s+in\s+(?:this\s+folder|here))[.?!]*$",
+    flags=re.IGNORECASE,
+)
+_ACTIVE_TERM_RUN_RE = re.compile(
+    r"^(?:please\s+|(?:can|could|would)\s+you\s+)?(?:run|execute)\s+(.+?)[.?!]*$",
+    flags=re.IGNORECASE,
+)
 
 
 def _extract_browser_search_query(cleaned: str) -> str:
@@ -300,6 +316,23 @@ def _extract_browser_search_query(cleaned: str) -> str:
         return ""
     q = m.group(1).strip(" .?!\"'")
     q = re.sub(r"\s+(?:on|in)\s+(?:google\s+)?(?:chrome|browser|google)$", "", q, flags=re.IGNORECASE).strip()
+    while True:
+        prev = q
+        q = re.sub(
+            r"^(?:(?:on|in)\s+(?:google\s+chrome|chrome|google|the\s+web|browser)|google|online|the\s+web)\b[\s,:-]*",
+            "",
+            q,
+            flags=re.IGNORECASE,
+        ).strip()
+        q = re.sub(
+            r"^(?:and\s+)?(?:find|tell|show|give|get)(?:\s+me)?\s+(?:the\s+)?",
+            "",
+            q,
+            flags=re.IGNORECASE,
+        ).strip()
+        q = re.sub(r"^(?:for|about)\s+", "", q, flags=re.IGNORECASE).strip()
+        if q == prev:
+            break
     return q
 
 
@@ -357,10 +390,60 @@ def _extract_direct_win_cmd(
             p = f"{let.upper()}:\\"
             return f"dir {p}", p
 
+    if find_open_terminal_window(target_hwnd) is not None:
+        m_cd = _TERM_CD_RE.match(stripped) or _TERM_CD_RE.match(cleaned)
+        if m_cd:
+            let = m_cd.group(1) or m_cd.group(2)
+            explicit_p = (m_cd.group(3) or "").strip()
+            p = f"{let.upper()}:\\" if let else explicit_p
+            if p:
+                return f"cd /d {p}", ""
+
+        m_dir_here = _TERM_DIR_HERE_RE.match(stripped) or _TERM_DIR_HERE_RE.match(cleaned)
+        if m_dir_here:
+            return "dir", ""
+
+    if is_terminal_hwnd(target_hwnd):
+        m_run = _ACTIVE_TERM_RUN_RE.match(stripped) or _ACTIVE_TERM_RUN_RE.match(cleaned)
+        if m_run:
+            raw_cmd = m_run.group(1).strip(" .?!")
+            if raw_cmd:
+                return raw_cmd, ""
+
     return None
 _WORD_EDIT_RE = re.compile(
     r"\bword\s+(?:doc(?:ument)?|file)\b.*\b(?:fill|edit|rewrite|polish|update|change|insert|fix|shorten|add|type|put|append|write)\b"
     r"|\b(?:fill|edit|rewrite|polish|update|change|insert|fix|shorten|add|type|put|append|write)\b.*\b(?:word\s+(?:doc(?:ument)?|file)|highlighted\s+(?:area|text|section|part)|on\s+the\s+highlighted)\b",
+    flags=re.IGNORECASE,
+)
+_NOTEPAD_EDIT_RE = re.compile(
+    r"\b(?:edit|rewrite|polish|fix|shorten|summarize|rephrase|clean\s+up)\b.*\b(?:notepad(?:\+\+)?|notebook)\b"
+    r"|\b(?:notepad(?:\+\+)?|notebook)\b.*\b(?:edit|rewrite|polish|fix|shorten|summarize|rephrase)\b",
+    flags=re.IGNORECASE,
+)
+_NOTEPAD_WRITE_RE = re.compile(
+    r"\b(?:open|launch|start)\s+(?:a\s+|my\s+)?(?:notepad(?:\+\+)?|notebook)\s+and\s+(?:write|type|add|put|append|note|create)\b"
+    r"|\b(?:write|type|add|put|append|insert|name)\b.*\b(?:in|into|to|on)\s+(?:my\s+|the\s+|that\s+)?(?:notepad(?:\+\+)?|notebook)\b"
+    r"|\b(?:create|make|new)\s+(?:a\s+|an\s+)?(?:notepad(?:\s+file)?|text\s+file|note\s+file)\b",
+    flags=re.IGNORECASE,
+)
+_ACTIVE_NOTEPAD_WRITE_RE = re.compile(
+    r"^(?:(?:so|soo|now|just|please|can\s+you|could\s+you)\s+)*(?:write|type|add|put|insert|append)\s+.+$",
+    flags=re.IGNORECASE,
+)
+_ACTIVE_NOTEPAD_EDIT_RE = re.compile(
+    r"^(?:(?:so|soo|now|just|please|can\s+you|could\s+you)\s+)*(?:edit|rewrite|polish|fix|shorten|summarize|rephrase)\s+(?:this|it|that|the\s+text|my\s+text|grammar|here)\b.*$",
+    flags=re.IGNORECASE,
+)
+_NOTEPAD_CLARIFY_RE = re.compile(
+    r"^(?:in|into|inside|on)\s+(?:my\s+|the\s+|that\s+)?(?:notepad(?:\+\+)?|notebook)[.?!]*$",
+    flags=re.IGNORECASE,
+)
+_GENERAL_CHAT_TOOL_HINT_RE = re.compile(
+    r"\b(?:open|launch|start|close|focus|switch|minimize|maximize|restore|run|execute|type|write|edit|rewrite|"
+    r"polish|create|make|word|docx|notepad|chrome|browser|tab|terminal|cmd|powershell|vmware|linux|ubuntu|"
+    r"ssh|screen|window|windows|ui|button|screenshot|file|files|folder|drive|search|google|youtube|whatsapp|"
+    r"remember|recall|forget|memory|delete|compress|zip)\b",
     flags=re.IGNORECASE,
 )
 # Requests mentioning multi-step PC/agent concepts always belong to the Tier 2 Tool-Calling Agent
@@ -392,6 +475,7 @@ def _match_deterministic_guard(
     cleaned: str,
     target_hwnd: int | None = None,
     last_dir_path: str = "",
+    last_user_text: str = "",
 ) -> tuple[str, str] | None:
     """Catch deterministic Tier 1 / Word / Agent commands before the 9-class ONNX classifier."""
     low = cleaned.lower()
@@ -418,10 +502,10 @@ def _match_deterministic_guard(
     search_q = _extract_browser_search_query(cleaned)
     if search_q and not _SEARCH_LOCAL_SKIP_RE.search(low_stripped):
         return ("BROWSER_SEARCH", "tier1")
-    if _DRIVE_OPEN_RE.search(low_stripped) or _DRIVE_OPEN_RE.search(low):
-        return ("OPEN_TARGET", "tier1")
     if _extract_direct_win_cmd(cleaned, target_hwnd=target_hwnd, last_dir_path=last_dir_path) is not None:
         return ("WIN_CMD_DIRECT", "tier2")
+    if _DRIVE_OPEN_RE.search(low_stripped) or _DRIVE_OPEN_RE.search(low):
+        return ("OPEN_TARGET", "tier1")
     if _BARE_TERMINAL_RE.match(stripped) or _BARE_TERMINAL_RE.match(cleaned):
         return ("OPEN_TERMINAL_DIRECT", "tier1")
     if _WIN_CTRL_RE.match(stripped) or _WIN_CTRL_RE.match(cleaned):
@@ -430,6 +514,21 @@ def _match_deterministic_guard(
         return ("CLOSE_TAB_DIRECT", "tier2")
     if _CLOSE_APP_RE.match(stripped) or _CLOSE_APP_RE.match(cleaned):
         return ("CLOSE_APP_DIRECT", "tier2")
+    if _NOTEPAD_EDIT_RE.search(low):
+        return ("NOTEPAD_EDIT", "tier2")
+    if _NOTEPAD_WRITE_RE.search(low):
+        return ("NOTEPAD_WRITE", "tier2")
+    if _NOTEPAD_CLARIFY_RE.fullmatch(low_stripped) and re.search(
+        r"\b(?:write|type|add|put|name)\b", last_user_text, flags=re.IGNORECASE
+    ):
+        return ("NOTEPAD_WRITE", "tier2")
+    if is_notepad_hwnd(target_hwnd):
+        if _ACTIVE_NOTEPAD_EDIT_RE.match(stripped) and not re.search(r"\b(?:word|cmd|terminal)\b", low):
+            return ("NOTEPAD_EDIT", "tier2")
+        if _ACTIVE_NOTEPAD_WRITE_RE.match(stripped) and not re.search(
+            r"\b(?:word|cmd|terminal|powershell|memory)\b", low
+        ):
+            return ("NOTEPAD_WRITE", "tier2")
     if (
         (_OPEN_APP_RE.match(stripped) or _OPEN_APP_RE.match(cleaned))
         and not re.search(
@@ -472,6 +571,7 @@ class JudeEngine:
         self._pending: dict[str, PendingConfirmation] = {}
         self._last_opened_target: str = ""
         self._last_dir_path: str = ""
+        self._last_user_text: str = ""
 
     @property
     def router_status(self) -> str:
@@ -703,13 +803,22 @@ class JudeEngine:
                 badge_text=f"Tier 1 · Instant · {total_ms:.1f} ms",
             )
 
+        prev_user_text = self._last_user_text
+        if not _NOTEPAD_CLARIFY_RE.fullmatch(_strip_lead_ins(cleaned).lower()):
+            self._last_user_text = cleaned
+
         drive_hint = re.search(r"\b(?:local\s+disk|drive)\s+([a-z])\b|\b([a-z])\s+drive\b", cleaned, flags=re.IGNORECASE)
         if drive_hint:
             let = (drive_hint.group(1) or drive_hint.group(2) or "").upper()
             if let:
                 self._last_dir_path = f"{let}:\\"
 
-        guard = _match_deterministic_guard(cleaned, target_hwnd=target_hwnd, last_dir_path=self._last_dir_path)
+        guard = _match_deterministic_guard(
+            cleaned,
+            target_hwnd=target_hwnd,
+            last_dir_path=self._last_dir_path,
+            last_user_text=prev_user_text,
+        )
         if guard is not None:
             guard_intent, guard_tier = guard
             route = RouteResult(
@@ -1077,6 +1186,97 @@ class JudeEngine:
                 pending=pending,
             )
 
+        # Tier 2: NOTEPAD_WRITE / NOTEPAD_EDIT stage editable confirmation with optional .undo.txt backup
+        if route.intent in {"NOTEPAD_WRITE", "NOTEPAD_EDIT"}:
+            is_edit = route.intent == "NOTEPAD_EDIT"
+            prep = prepare_notepad_write(
+                cleaned,
+                self.ollama,
+                target_hwnd=target_hwnd,
+                force_edit=is_edit,
+                memory_db_path=self.memory_db_path,
+                fallback_instruction=prev_user_text,
+            )
+            total_ms = (time.perf_counter() - t_start) * 1000.0
+            if not prep.get("ok"):
+                err = prep.get("error", "Could not prepare Notepad action.")
+                return EngineResponse(
+                    reply=err,
+                    spoken_summary=_spoken_excerpt(err),
+                    intent=route.intent,
+                    tier_used="tier2",
+                    confidence=route.confidence,
+                    gate_action="direct",
+                    router_ms=route.latency_ms,
+                    total_ms=total_ms,
+                    badge_text=f"Notepad · {total_ms / 1000:.2f} s",
+                )
+
+            pid = uuid.uuid4().hex[:10]
+            kind = "notepad_edit" if prep.get("mode") == "edit_live" else "notepad_write"
+            title_txt = (
+                f"Confirm Notepad Edit ({prep.get('window_title', 'Notepad')})"
+                if kind == "notepad_edit"
+                else "Confirm Notepad Text"
+            )
+            summary_txt = (
+                "Review the proposed revision below. A lightweight text undo snapshot will be saved first."
+                if kind == "notepad_edit"
+                else "Review or edit the proposed text before J.U.D.E. writes it to Notepad."
+            )
+            backup_note = (
+                f"Text undo snapshot saved into {self.backups_dir.name}/ before applying."
+                if kind == "notepad_edit"
+                else "Existing files are never overwritten."
+            )
+            pending = PendingConfirmation(
+                id=pid,
+                kind=kind,
+                title=title_txt,
+                summary=summary_txt,
+                intent=route.intent,
+                confidence=route.confidence,
+                target_path=str(prep.get("target_path") or "Notepad"),
+                backup_note=backup_note,
+                before_text=str(prep.get("before_text") or ""),
+                after_text=str(prep.get("after_text") or ""),
+                payload={**prep, "original_text": cleaned, "router_ms": route.latency_ms},
+            )
+            self._pending[pid] = pending
+            return EngineResponse(
+                reply=f"Ready to update `{pending.target_path}`. Review and confirm to apply.",
+                spoken_summary="I prepared the text for Notepad. Please review and confirm.",
+                intent=route.intent,
+                tier_used="pending",
+                confidence=route.confidence,
+                gate_action="confirm",
+                router_ms=route.latency_ms,
+                total_ms=total_ms,
+                badge_text=f"Notepad · Confirm ({total_ms / 1000:.2f} s)",
+                pending=pending,
+            )
+
+        # Fast path for pure conversational Q&A (skipping tool schemas)
+        if (
+            route.intent == "GENERAL_CHAT"
+            and route.confidence >= TIER1_CONFIDENCE_THRESHOLD
+            and hasattr(self.ollama, "chat")
+            and not _GENERAL_CHAT_TOOL_HINT_RE.search(cleaned)
+        ):
+            reply = self.ollama.chat(cleaned, max_tokens=280)
+            total_ms = (time.perf_counter() - t_start) * 1000.0
+            return EngineResponse(
+                reply=reply,
+                spoken_summary=_spoken_excerpt(reply),
+                intent=route.intent,
+                tier_used="tier2",
+                confidence=route.confidence,
+                gate_action=route.gate_action,
+                router_ms=route.latency_ms,
+                total_ms=total_ms,
+                badge_text=f"Tier 2 · Chat · {total_ms / 1000:.2f} s",
+            )
+
         # Everything else (including silent <0.88 Tier 1 escalations) goes to Tier 2 Tool Agent
         return self._run_tier2_agent(
             cleaned=cleaned,
@@ -1174,6 +1374,29 @@ class JudeEngine:
                 router_ms=router_ms,
                 total_ms=total_ms,
                 badge_text=f"Agent · Created · {total_ms:.0f} ms",
+            )
+
+        if pending.kind in {"notepad_write", "notepad_edit"}:
+            dry_run = bool(pending.payload.get("dry_run", False))
+            reply = execute_notepad_action(
+                pending.payload,
+                edited_text=edited_after_text,
+                backups_dir=self.backups_dir,
+                open_after=True,
+                dry_run=dry_run,
+            )
+            log_activity(pending.kind, Path(pending.target_path).name or "Notepad", "", db_path=self.memory_db_path)
+            total_ms = (time.perf_counter() - t_start) * 1000.0
+            return EngineResponse(
+                reply=reply,
+                spoken_summary=_spoken_excerpt(reply),
+                intent=pending.intent,
+                tier_used="tier2",
+                confidence=pending.confidence,
+                gate_action="direct",
+                router_ms=router_ms,
+                total_ms=total_ms,
+                badge_text=f"Notepad · Applied ({total_ms:.0f} ms)",
             )
 
         if pending.kind == "close_tab":

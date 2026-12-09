@@ -22,7 +22,7 @@ JUDE_SYSTEM_PROMPT = (
 
 
 class OllamaClient:
-    """HTTP client for local Ollama supporting chat, native tool-calling, and num_ctx=4096."""
+    """HTTP client for local Ollama supporting chat, native tool-calling, and num_ctx=2048."""
 
     def __init__(
         self,
@@ -53,7 +53,7 @@ class OllamaClient:
             self._history = self._history[-16:]
 
     def get_history(self) -> list[dict[str, str]]:
-        return list(self._history[-12:])
+        return list(self._history[-6:])
 
     def is_reachable(self, timeout: float = 2.0) -> bool:
         try:
@@ -78,6 +78,8 @@ class OllamaClient:
 
         env = os.environ.copy()
         env["OLLAMA_MODELS"] = str(OLLAMA_MODELS_DIR)
+        env.setdefault("OLLAMA_FLASH_ATTENTION", "1")
+        env.setdefault("OLLAMA_KV_CACHE_TYPE", "q8_0")
         creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
         try:
             subprocess.Popen(
@@ -102,7 +104,7 @@ class OllamaClient:
         prompt: str,
         system: str | None = None,
         temperature: float = 0.25,
-        max_tokens: int = 600,
+        max_tokens: int = 360,
         use_history: bool = True,
     ) -> str:
         """Send a chat request to local Ollama and return the reply text."""
@@ -146,7 +148,7 @@ class OllamaClient:
         messages: list[dict],
         tools: list[dict],
         temperature: float = 0.2,
-        max_tokens: int = 600,
+        max_tokens: int = 360,
     ) -> dict:
         """Send a native Ollama /api/chat tool-calling turn and return {'ok', 'message', 'error'}."""
         if not self.ensure_server_running():

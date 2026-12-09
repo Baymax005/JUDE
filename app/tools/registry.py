@@ -393,11 +393,11 @@ def select_tools_for_turn(user_text: str, live_ctx: str = "") -> list[dict]:
 
 
 _TOOL_CALL_TAG_RE = re.compile(
-    r"<(?:tool_call|function_call)>\s*(\{.*?\})\s*</(?:tool_call|function_call)>",
+    r"<(?:tool_call|function_call|tool)>\s*(\{.*?\})\s*</(?:tool_call|function_call|tool)>",
     flags=re.DOTALL | re.IGNORECASE,
 )
 _ANY_TOOL_TAG_STRIP_RE = re.compile(
-    r"<(?:tool_call|function_call|function_calls)>.*?</(?:tool_call|function_call|function_calls)>",
+    r"<(?:tool_call|function_call|function_calls|tool)>.*?</(?:tool_call|function_call|function_calls|tool)>",
     flags=re.DOTALL | re.IGNORECASE,
 )
 _FAKE_TOOL_CLAIM_RE = re.compile(
@@ -704,13 +704,11 @@ def run_agent_turn(
 ) -> dict:
     """Run up to max_steps native Ollama tool-calling turns with live window & habit context."""
     live_ctx = get_live_context_header(target_hwnd=target_hwnd, memory_db_path=memory_db_path)
-    sys_content = JUDE_SYSTEM_PROMPT
-    if live_ctx:
-        sys_content += f"\n\n[Live Context]\n{live_ctx}"
+    user_payload = f"[Live Context]\n{live_ctx}\n\nUser: {user_text}" if live_ctx else user_text
 
-    messages: list[dict] = [{"role": "system", "content": sys_content}]
+    messages: list[dict] = [{"role": "system", "content": JUDE_SYSTEM_PROMPT}]
     messages.extend(ollama.get_history())
-    messages.append({"role": "user", "content": user_text})
+    messages.append({"role": "user", "content": user_payload})
 
     all_sources: list[tuple[str, str]] = []
     tools_used: list[str] = []
@@ -777,6 +775,24 @@ def run_agent_turn(
                     "tools_used": tools_used,
                     "opened_targets": opened_targets,
                 }
+            if len(tool_calls) == 1 and tool_name == "google_search" and not bool(tool_args.get("open_in_browser")):
+                try:
+                    parsed_search = json.loads(result_json)
+                except Exception:
+                    parsed_search = {}
+                summary_txt = str(parsed_search.get("summary") or "").strip()
+                if parsed_search.get("ok") and summary_txt:
+                    ollama.record_turn(user_text, summary_txt)
+                    if all_sources and "Sources:" not in summary_txt:
+                        src_lines = "\n".join(f"- [{t}]({u})" for t, u in all_sources[:3])
+                        summary_txt = f"{summary_txt}\n\nSources:\n{src_lines}"
+                    return {
+                        "reply": summary_txt,
+                        "sources": all_sources,
+                        "pending_spec": None,
+                        "tools_used": tools_used,
+                        "opened_targets": opened_targets,
+                    }
             messages.append({"role": "tool", "content": result_json})
 
     # Final synthesis turn after tool steps complete

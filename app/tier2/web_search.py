@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import re
 
 import trafilatura
@@ -23,6 +24,20 @@ def clean_search_query(text: str) -> str:
     return stripped or cleaned
 
 
+def _fetch_page_excerpt(url: str) -> str:
+    if not url:
+        return ""
+    try:
+        downloaded = trafilatura.fetch_url(url)
+        if downloaded:
+            extracted = trafilatura.extract(downloaded, include_comments=False, include_tables=False)
+            if extracted:
+                return " ".join(extracted.split())[:1200]
+    except Exception:
+        pass
+    return ""
+
+
 def run_web_search(text: str, ollama: OllamaClient, max_results: int = 4) -> tuple[str, list[tuple[str, str]]]:
     """Search DuckDuckGo, extract top pages with trafilatura, and summarize via Ollama."""
     query = clean_search_query(text)
@@ -35,26 +50,32 @@ def run_web_search(text: str, ollama: OllamaClient, max_results: int = 4) -> tup
         return f"No web results were returned for '{query}'.", []
 
     sources: list[tuple[str, str]] = []
-    context_blocks: list[str] = []
-
+    items: list[tuple[int, str, str, str]] = []
     for idx, item in enumerate(raw_results[:max_results], start=1):
         title = str(item.get("title", "Untitled")).strip()
         url = str(item.get("href") or item.get("url") or "").strip()
         snippet = str(item.get("body") or item.get("snippet") or "").strip()
         if url:
             sources.append((title, url))
+        items.append((idx, title, url, snippet))
 
-        page_excerpt = ""
-        if idx <= 2 and url:
-            try:
-                downloaded = trafilatura.fetch_url(url)
-                if downloaded:
-                    extracted = trafilatura.extract(downloaded, include_comments=False, include_tables=False)
-                    if extracted:
-                        page_excerpt = " ".join(extracted.split())[:1200]
-            except Exception:
-                page_excerpt = ""
+    excerpts: dict[int, str] = {}
+    fetch_targets = [(idx, url) for idx, _, url, _ in items if idx <= 2 and url]
+    if fetch_targets:
+        pool = ThreadPoolExecutor(max_workers=2)
+        try:
+            futures = {idx: pool.submit(_fetch_page_excerpt, url) for idx, url in fetch_targets}
+            for idx, fut in futures.items():
+                try:
+                    excerpts[idx] = fut.result(timeout=4.0)
+                except Exception:
+                    excerpts[idx] = ""
+        finally:
+            pool.shutdown(wait=False, cancel_futures=True)
 
+    context_blocks: list[str] = []
+    for idx, title, url, snippet in items:
+        page_excerpt = excerpts.get(idx, "")
         block = f"[{idx}] {title} ({url})\nSnippet: {snippet}"
         if page_excerpt:
             block += f"\nExcerpt: {page_excerpt}"

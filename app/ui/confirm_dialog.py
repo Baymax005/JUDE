@@ -24,7 +24,7 @@ class ConfirmationDialog(QDialog):
 
         self.setWindowTitle(pending.title)
         self.setWindowFlags(self.windowFlags() | Qt.WindowType.WindowStaysOnTopHint)
-        self.setMinimumWidth(520 if pending.kind in {"word_edit", "word_create", "vmware_cmd"} else 420)
+        self.setMinimumWidth(520 if pending.kind in {"word_edit", "word_create", "notepad_edit", "notepad_write", "vmware_cmd"} else 420)
 
         self.setStyleSheet(
             """
@@ -110,7 +110,7 @@ class ConfirmationDialog(QDialog):
             layout.addWidget(backup_lbl)
 
         self.after_edit: QPlainTextEdit | None = None
-        if pending.kind == "word_edit":
+        if pending.kind in {"word_edit", "notepad_edit"}:
             before_lbl = QLabel("Original Text (Before):")
             before_lbl.setObjectName("metaLbl")
             before_box = QPlainTextEdit(pending.before_text)
@@ -126,7 +126,7 @@ class ConfirmationDialog(QDialog):
             layout.addWidget(before_box)
             layout.addWidget(after_lbl)
             layout.addWidget(self.after_edit)
-        elif pending.kind == "word_create":
+        elif pending.kind in {"word_create", "notepad_write"}:
             content_lbl = QLabel("Proposed Document Content (editable):")
             content_lbl.setObjectName("metaLbl")
             self.after_edit = QPlainTextEdit(pending.after_text)
