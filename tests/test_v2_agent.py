@@ -1302,6 +1302,138 @@ def test_live_session_fixes_voice_notepad_terminal_search() -> None:
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def test_demo_screenshot_bugfixes() -> None:
+    from app.engine import JudeEngine
+    from app.tier1 import actions as actions_mod
+    from app.tier2.notepad_editor import prepare_notepad_write
+    from app.tools.registry import run_agent_turn
+    from app.voice.listener import _HALLUCINATION_RE
+
+    # 1. Whisper MSWordDoc hallucination regex & single-char noise check
+    assert _HALLUCINATION_RE.search("Microsoft Office Word Document MSWordDoc Word.Document.8")
+    assert _HALLUCINATION_RE.search("Microsoft Word Document MSWordDoc Word.Document.8")
+    assert not _HALLUCINATION_RE.search("Open Microsoft Word")
+
+    tmp = _make_temp_dir("demo_screenshot_fixes")
+    try:
+        class _DraftOllama:
+            def get_history(self) -> list[dict]:
+                return []
+
+            def record_turn(self, u: str, a: str) -> None:
+                pass
+
+            def chat(self, prompt, temperature=0.25, max_tokens=360, use_history=True):
+                return "Pakistan is a diverse South Asian country known for its mountains, culture, and hospitality."
+
+            def chat_with_tools(self, messages, tools, temperature=0.2, max_tokens=360):
+                return {
+                    "ok": True,
+                    "message": {
+                        "role": "assistant",
+                        "content": "<tool_results>{}</tool_results> I staged the message for you in WhatsApp.",
+                    },
+                    "error": "",
+                }
+
+        engine = JudeEngine(
+            memory_db_path=tmp / "memory.db",
+            backups_dir=tmp / "backups",
+            feedback_path=tmp / "feedback.jsonl",
+            ollama=_DraftOllama(),
+        )
+
+        # 2. System Status routes deterministically to Tier 1 SYSTEM_INFO
+        r_sys = engine.process("Give me a quick system status report")
+        assert r_sys.tier_used == "tier1" and r_sys.intent == "SYSTEM_INFO" and "RAM:" in r_sys.reply, r_sys
+
+        # 3. Notepad generative cue ('some words on pakistan') calls LLM drafting instead of literal paste
+        with patch("app.tier2.notepad_editor.find_open_notepad_window", return_value={"hwnd": 404, "title": "Untitled - Notepad", "process": "notepad.exe"}):
+            prep_pk = prepare_notepad_write("write some words on pakistan", _DraftOllama(), target_hwnd=404)
+            assert prep_pk["ok"] and "South Asian" in prep_pk["after_text"], prep_pk
+
+        # Hyphenated length-modified note prompt ('a 2-sentence note about Pakistan') also triggers LLM drafting
+        prep_2s = prepare_notepad_write("Write a 2-sentence note about Pakistan in notepad", _DraftOllama(), save_path=str(tmp))
+        assert prep_2s["ok"] and "South Asian" in prep_2s["after_text"], prep_2s
+
+        # 3b. Personal memory query ('What is my name?') answers via fast Tier 1 RECALL_MEMORY
+        from app.tier1.memory import save_memory
+        save_memory("My name is Muhammad Ali", db_path=tmp / "memory.db")
+        r_name = engine.process("What is my name?")
+        assert r_name.tier_used == "tier1" and r_name.intent == "RECALL_MEMORY" and "Muhammad Ali" in r_name.reply, r_name
+
+        # 3c. Final max_steps synthesis turn strips <tool_results> tags
+        class _MaxStepsLeakOllama:
+            def get_history(self) -> list[dict]:
+                return []
+
+            def record_turn(self, u: str, a: str) -> None:
+                pass
+
+            def chat_with_tools(self, messages, tools, temperature=0.2, max_tokens=360):
+                if tools:
+                    return {
+                        "ok": True,
+                        "message": {"role": "assistant", "tool_calls": [{"function": {"name": "list_windows", "arguments": {}}}]},
+                        "error": "",
+                    }
+                return {
+                    "ok": True,
+                    "message": {"role": "assistant", "content": "<tool_results>leaked_json</tool_results> Done."},
+                    "error": "",
+                }
+
+        turn_max = run_agent_turn(
+            user_text="List windows",
+            ollama=_MaxStepsLeakOllama(),
+            memory_db_path=tmp / "memory.db",
+            backups_dir=tmp / "backups",
+            max_steps=1,
+        )
+        assert "<tool_results>" not in turn_max["reply"] and "Done." in turn_max["reply"], turn_max
+
+        # 4. Chrome 'Open a new tab in my current Chrome' uses Ctrl+T in running browser
+        fake_chrome = [
+            {"hwnd": 707, "title": "Google - Google Chrome", "process": "chrome.exe", "class_name": "Chrome_WidgetWin_1", "pid": 7007}
+        ]
+        with patch("app.tier1.actions.list_open_windows", return_value=fake_chrome), patch(
+            "app.engine.open_new_tab_in_running_browser", return_value=(True, "Opened a new tab in `Google - Google Chrome`.")
+        ) as mock_ctrl_t, patch("app.engine.open_chrome") as mock_open_ch:
+            r_tab = engine.process("No, open a new tab in my current Chrome.", target_hwnd=707)
+            assert r_tab.tier_used == "tier1" and mock_ctrl_t.called and not mock_open_ch.called, r_tab
+
+        # 5. Repeated verb + hyphen-insensitive match ('Minimize, minimize anti-gravity')
+        fake_agy = [
+            {"hwnd": 808, "title": "Jude - Antigravity", "process": "Antigravity.exe", "class_name": "Chrome_WidgetWin_1", "pid": 8008}
+        ]
+        with patch("app.tier1.actions.list_open_windows", return_value=fake_agy), patch(
+            "app.tier1.actions.win32gui.ShowWindow"
+        ) as mock_sw:
+            r_min = engine.process("Minimize, minimize anti-gravity")
+            assert r_min.tier_used == "tier1" and "Antigravity" in r_min.reply and mock_sw.called, r_min
+
+        # 6. Honest WhatsApp refusal + <tool_results> / fake-message hallucination guard
+        r_wa = engine.process("Can you message IBS?")
+        assert r_wa.tier_used == "tier1" and "cannot send or stage WhatsApp messages" in r_wa.reply, r_wa
+
+        turn = run_agent_turn(
+            user_text="Send message",
+            ollama=_DraftOllama(),
+            memory_db_path=tmp / "memory.db",
+            backups_dir=tmp / "backups",
+        )
+        assert "<tool_results>" not in turn["reply"] and "didn't run any action" in turn["reply"], turn
+
+        # 7. Noun-only noise ('Microsoft Office Word Document') must NOT launch Word
+        with patch("app.engine.open_target") as mock_open:
+            r_noun = engine.process("Microsoft Office Word Document")
+            assert not mock_open.called, r_noun
+
+        print("[OK] Demo screenshot bugfixes (hallucinations, system status, Notepad draft, Ctrl+T, Antigravity, WhatsApp, open verb guard) passed")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def main() -> int:
     configure_d_drive_env()
     assert_no_c_drive_leakage()
@@ -1321,6 +1453,7 @@ def main() -> int:
     test_demo_hardening_date_screenshot_cmd_typo_and_drive_search()
     test_pre_demo_polish_notepad_aliases_ps_and_speed()
     test_live_session_fixes_voice_notepad_terminal_search()
+    test_demo_screenshot_bugfixes()
     print("\nALL J.U.D.E. V2 AGENT TESTS PASSED!")
     return 0
 

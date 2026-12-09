@@ -397,13 +397,16 @@ _TOOL_CALL_TAG_RE = re.compile(
     flags=re.DOTALL | re.IGNORECASE,
 )
 _ANY_TOOL_TAG_STRIP_RE = re.compile(
-    r"<(?:tool_call|function_call|function_calls|tool)>.*?</(?:tool_call|function_call|function_calls|tool)>",
+    r"<(?:tool_call|function_call|function_calls|tool|tool_results|tool_response)>.*?</(?:tool_call|function_call|function_calls|tool|tool_results|tool_response)>",
     flags=re.DOTALL | re.IGNORECASE,
 )
 _FAKE_TOOL_CLAIM_RE = re.compile(
     r"(?:\bI\s+(?:called|executed|ran|invoked)\s+(?:window_control|close_app|close_browser_tab|open_app_or_site|"
     r"open_terminal|run_windows_command|google_search|read_active_screen|edit_word_doc|create_word_doc|"
     r"list_windows|focus_window)\b"
+    r"|\bI\s+(?:have\s+)?staged\s+(?:the\s+|a\s+)?message\b"
+    r"|\bI\s+(?:sent|staged)\s+(?:the\s+|a\s+)?(?:whatsapp\s+)?message\b"
+    r"|^\[\s*(?:minimize|maximize|restore|open_word_doc|save_word_doc|close_app|window_control)\b"
     r"|\bStaged\s+opening\b|\bUsed\s+Google\s+Search\s+on\s+Chrome\b)",
     flags=re.IGNORECASE,
 )
@@ -798,7 +801,7 @@ def run_agent_turn(
     # Final synthesis turn after tool steps complete
     final_resp = ollama.chat_with_tools(messages=messages, tools=[])
     final_msg = final_resp.get("message") or {}
-    reply = _TOOL_CALL_TAG_RE.sub("", str(final_msg.get("content") or "")).strip() or "Completed your request."
+    reply = _ANY_TOOL_TAG_STRIP_RE.sub("", _TOOL_CALL_TAG_RE.sub("", str(final_msg.get("content") or ""))).strip() or "Completed your request."
     ollama.record_turn(user_text, reply)
     if all_sources and "Sources:" not in reply:
         src_lines = "\n".join(f"- [{t}]({u})" for t, u in all_sources[:3])

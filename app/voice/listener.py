@@ -75,6 +75,10 @@ _HALLUCINATION_PHRASES = {
     "okay",
     "okay.",
 }
+_HALLUCINATION_RE = re.compile(
+    r"\b(?:msworddoc|word\.document\.\d+|microsoft\s+(?:office\s+)?word\s+document)\b",
+    flags=re.IGNORECASE,
+)
 
 
 def _preprocess_audio(clip: np.ndarray, sample_rate: int = 16000) -> tuple[np.ndarray, float]:
@@ -355,7 +359,7 @@ class VoiceListener(QObject):
                 "speech_pad_ms": 300,
             },
             "condition_on_previous_text": False,
-            "hotwords": "Jude WhatsApp Chrome Google Word Explorer Terminal CMD VMware",
+            "hotwords": "Jude WhatsApp Chrome Google Notepad Explorer Terminal CMD VMware",
         }
         kwargs = {
             k: v
@@ -381,6 +385,10 @@ class VoiceListener(QObject):
         if not full_text:
             return ""
 
+        if _HALLUCINATION_RE.search(full_text):
+            return ""
+        if len(re.sub(r"[^a-zA-Z0-9]", "", full_text)) < 2:
+            return ""
         if _is_prompt_echo(full_text):
             return ""
 

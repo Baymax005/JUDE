@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import threading
 import time
@@ -25,11 +26,13 @@ from app.tier1.actions import (
     execute_close_browser_tab,
     execute_compression,
     execute_windows_command,
+    find_open_browser_window,
     find_open_terminal_window,
     get_system_info,
     is_terminal_hwnd,
     navigate_files,
     open_chrome,
+    open_new_tab_in_running_browser,
     open_target,
     open_terminal,
     plan_close_app,
@@ -209,6 +212,11 @@ _MEMORY_LIST_RE = re.compile(
     r"\b(?:what(?:'s|\s+is)\s+(?:inside|in)\s+your\s+memory|(?:show|list)\s+(?:my\s+)?memor(?:y|ies)|what\s+do\s+you\s+remember)\b",
     flags=re.IGNORECASE,
 )
+_PERSONAL_RECALL_RE = re.compile(
+    r"^(?:(?:hey|hi|hello)\s+)?(?:jude[\s,:-]+)?(?:what(?:'s|\s+is)|tell\s+me|do\s+you\s+know)\s+my\s+"
+    r"(?:name|roll(?:\s+number)?|enroll\w*|email|id|phone|number|address|project|meeting|room|birthday|age)\b",
+    flags=re.IGNORECASE,
+)
 _MEMORY_DELETE_RE = re.compile(
     r"^(?:(?:hey\s+)?jude[\s,]+)?(?:uh\s+)?(?:please\s+|can\s+you\s+)?"
     r"(?:forget\b|(?:delete|remove|erase|clear)\s+(?:[\w\s]+\s+)?memor(?:y|ies)\b|(?:delete|remove|erase)\s+(?:my|the)\s+(?:saved\s+)?)",
@@ -235,6 +243,17 @@ _DATE_TIME_RE = re.compile(
     r"|\bday\s+to\s+day\b)",
     flags=re.IGNORECASE,
 )
+_SYSTEM_STATUS_RE = re.compile(
+    r"(?:\b(?:system\s+status(?:\s+report)?|battery\s+status|ram\s+usage|free\s+(?:disk\s+)?space|disk\s+space|storage\s+status)\b"
+    r"|^(?:give\s+me\s+(?:a\s+)?quick\s+|check\s+|show\s+(?:me\s+)?)?system\s+(?:status|info|health|snapshot|report)\b)",
+    flags=re.IGNORECASE,
+)
+_UNSUPPORTED_WHATSAPP_MSG_RE = re.compile(
+    r"(?:^(?:please\s+|can\s+you\s+|could\s+you\s+)?(?:message|text)\s+(?!me\b)[A-Za-z0-9_+.-]{2,}(?:\s+on\s+whatsapp)?[.?!]*$"
+    r"|\b(?:send|stage|write)\s+(?:a\s+|this\s+)?(?:whatsapp\s+)?message\s+to\b"
+    r"|\bmessage\s+.+?\s+on\s+whatsapp\b)",
+    flags=re.IGNORECASE,
+)
 _SCREENSHOT_RE = re.compile(
     r"(?:\btake\s+(?:a\s+)?(?:screen\s*short|screen\s*shot|screenshot|snap(?:shot)?)\b"
     r"|\bcapture\s+(?:my\s+|the\s+|this\s+)?(?:screen|window)\b"
@@ -248,7 +267,7 @@ _LOCAL_FILE_SEARCH_RE = re.compile(
 )
 _WIN_CTRL_RE = re.compile(
     r"^(?:(?:(?:hey|hi|hello)\s+)?jude[\s,:-]+)?(?:please\s+|can\s+you\s+)?"
-    r"(minimize|maximize|restore)(?:\s+(?:the\s+|my\s+)?(.+?))?[.?!]*$",
+    r"(?:(?:minimize|maximize|restore)[\s,]+)*(minimize|maximize|restore)(?:[\s,]+(?:the\s+|my\s+)?(.+?))?[.?!]*$",
     flags=re.IGNORECASE,
 )
 _CLOSE_TAB_RE = re.compile(
@@ -481,7 +500,7 @@ def _match_deterministic_guard(
     low = cleaned.lower()
     stripped = _strip_lead_ins(cleaned)
     low_stripped = stripped.lower()
-    if _MEMORY_LIST_RE.search(low):
+    if _MEMORY_LIST_RE.search(low) or _PERSONAL_RECALL_RE.search(stripped) or _PERSONAL_RECALL_RE.search(cleaned):
         return ("RECALL_MEMORY", "tier1")
     if _MEMORY_DELETE_RE.search(low):
         return ("DELETE_MEMORY", "tier1")
@@ -491,8 +510,10 @@ def _match_deterministic_guard(
         return ("READ_SELECTION", "tier1")
     if _SCREEN_QUERY_RE.search(low):
         return ("EXPLAIN_SCREEN", "tier2")
-    if _DATE_TIME_RE.search(stripped) or _DATE_TIME_RE.search(cleaned):
+    if _DATE_TIME_RE.search(stripped) or _DATE_TIME_RE.search(cleaned) or _SYSTEM_STATUS_RE.search(stripped) or _SYSTEM_STATUS_RE.search(cleaned):
         return ("SYSTEM_INFO", "tier1")
+    if _UNSUPPORTED_WHATSAPP_MSG_RE.search(stripped) or _UNSUPPORTED_WHATSAPP_MSG_RE.search(cleaned):
+        return ("UNSUPPORTED_MESSAGING", "tier1")
     if _SCREENSHOT_RE.search(stripped) or _SCREENSHOT_RE.search(cleaned):
         return ("TAKE_SCREENSHOT", "tier1")
     if _LOCAL_FILE_SEARCH_RE.match(stripped) or _LOCAL_FILE_SEARCH_RE.match(cleaned):
@@ -605,11 +626,20 @@ class JudeEngine:
             _, msg = read_highlighted_text(target_hwnd=target_hwnd)
             return msg
         if intent == "OPEN_NEW_TAB":
-            ok, msg = open_chrome(url="chrome://newtab")
+            browser_win = find_open_browser_window(target_hwnd)
+            if browser_win is not None and (
+                (target_hwnd and int(browser_win.get("hwnd") or 0) == int(target_hwnd))
+                or os.environ.get("JUDE_HEADLESS_TEST") != "1"
+            ):
+                ok, msg = open_new_tab_in_running_browser(target_hwnd=target_hwnd)
+            else:
+                ok, msg = open_chrome(url="chrome://newtab")
             if ok:
                 self._last_opened_target = "chrome"
                 log_activity("open_target", "Chrome new tab", msg, db_path=self.memory_db_path)
             return msg
+        if intent == "UNSUPPORTED_MESSAGING":
+            return "I can open WhatsApp for you, but I cannot send or stage WhatsApp messages automatically yet."
         if intent == "BROWSER_SEARCH":
             q = _extract_browser_search_query(text)
             url = f"https://www.google.com/search?q={quote_plus(q)}"
@@ -1093,22 +1123,27 @@ class JudeEngine:
         # Tier 1 direct execution ONLY when high confidence (>= 0.88). Zero nagging confirm popups!
         if route.tier == "tier1" and route.confidence >= TIER1_CONFIDENCE_THRESHOLD:
             if route.intent == "OPEN_TARGET":
-                ok, msg = open_target(cleaned)
-                if ok:
-                    log_activity("open_target", cleaned[:120], msg, db_path=self.memory_db_path)
-                    total_ms = (time.perf_counter() - t_start) * 1000.0
-                    return EngineResponse(
-                        reply=msg,
-                        spoken_summary=_spoken_excerpt(msg),
-                        intent=route.intent,
-                        tier_used="tier1",
-                        confidence=route.confidence,
-                        gate_action="direct",
-                        router_ms=route.latency_ms,
-                        total_ms=total_ms,
-                        badge_text=f"Tier 1 · Fast · {total_ms:.1f} ms",
-                    )
-                # Unknown open target -> let Tier 2 agent handle (browser, navigate, focus, etc.)
+                if re.search(
+                    r"\b(?:open|launch|start|run|go\s+to|take\s+me|show|bring|pull\s+up)\b|[:\\/]",
+                    cleaned,
+                    flags=re.IGNORECASE,
+                ):
+                    ok, msg = open_target(cleaned)
+                    if ok:
+                        log_activity("open_target", cleaned[:120], msg, db_path=self.memory_db_path)
+                        total_ms = (time.perf_counter() - t_start) * 1000.0
+                        return EngineResponse(
+                            reply=msg,
+                            spoken_summary=_spoken_excerpt(msg),
+                            intent=route.intent,
+                            tier_used="tier1",
+                            confidence=route.confidence,
+                            gate_action="direct",
+                            router_ms=route.latency_ms,
+                            total_ms=total_ms,
+                            badge_text=f"Tier 1 · Fast · {total_ms:.1f} ms",
+                        )
+                # Unknown open target or noun-only noise -> let Tier 2 agent handle
             else:
                 reply = self._run_tier1_action(route.intent, cleaned, target_hwnd=target_hwnd)
                 total_ms = (time.perf_counter() - t_start) * 1000.0
@@ -1259,7 +1294,7 @@ class JudeEngine:
         # Fast path for pure conversational Q&A (skipping tool schemas)
         if (
             route.intent == "GENERAL_CHAT"
-            and route.confidence >= TIER1_CONFIDENCE_THRESHOLD
+            and route.confidence >= 0.70
             and hasattr(self.ollama, "chat")
             and not _GENERAL_CHAT_TOOL_HINT_RE.search(cleaned)
         ):

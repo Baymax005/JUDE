@@ -25,8 +25,13 @@ from app.tier2.screen_reader import capture_window_context
 
 _NOTEPAD_PROCESSES = {"notepad.exe", "notepad++.exe"}
 _GENERATIVE_CUE_RE = re.compile(
-    r"^(?:a\s+note\s+(?:about|on|for)|an?\s+(?:essay|poem|list|paragraph|summary|letter|story|email|outline|report)\b|"
-    r"code\s+for\b|steps\s+(?:to|for)\b|about\s+\w)",
+    r"^(?:"
+    r"(?:some|a\s+few|\d+)\s+(?:words|lines|sentences|paragraphs|points|facts|bullets|things)\s+(?:on|about|for)\b"
+    r"|(?:something|anything|info|information|details|facts|notes)\s+(?:on|about|regarding)\b"
+    r"|(?:an?\s+)?(?:(?:short|brief|quick|small|long|\d+[-\s]?(?:word|line|sentence|paragraph|point|bullet)s?)\s+)*(?:note|essay|poem|list|paragraph|summary|letter|story|email|outline|report|bio|description|intro(?:duction)?)\s+(?:on|about|for|of)\b"
+    r"|an?\s+(?:essay|poem|list|paragraph|summary|letter|story|email|outline|report)\b"
+    r"|code\s+for\b|steps\s+(?:to|for)\b|about\s+\w"
+    r")",
     flags=re.IGNORECASE,
 )
 _MEMORY_VALUE_QUERY_RE = re.compile(

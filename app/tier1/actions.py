@@ -676,6 +676,24 @@ def take_screenshot(
     return False, "Could not save screenshot to Pictures or backups folder."
 
 
+def _compact_match(query: str, title: str, process: str) -> bool:
+    """Match query against window title or process name, ignoring spaces/hyphens/underscores."""
+    q = (query or "").strip().lower()
+    if not q:
+        return False
+    t_low = (title or "").lower()
+    p_low = (process or "").lower().replace(".exe", "")
+    if q in t_low or q in p_low:
+        return True
+    q_comp = re.sub(r"[\s_-]+", "", q)
+    if len(q_comp) >= 3:
+        t_comp = re.sub(r"[\s_-]+", "", t_low)
+        p_comp = re.sub(r"[\s_-]+", "", p_low)
+        if q_comp in t_comp or q_comp in p_comp:
+            return True
+    return False
+
+
 def control_window(
     action: str,
     query: str = "",
@@ -700,7 +718,7 @@ def control_window(
 
     if q:
         for win in list_open_windows():
-            if q in win["title"].lower() or q in win["process"].lower().replace(".exe", ""):
+            if _compact_match(q, win["title"], win["process"]):
                 hwnd = win["hwnd"]
                 chosen_title = win["title"]
                 chosen_proc = win["process"]
@@ -769,7 +787,7 @@ def focus_window(query: str) -> tuple[bool, str]:
         return False, "Tell me which open window you want to focus."
     windows = list_open_windows()
     for win in windows:
-        if q in win["title"].lower() or q in win["process"].lower().replace(".exe", ""):
+        if _compact_match(q, win["title"], win["process"]):
             hwnd = win["hwnd"]
             try:
                 if win32gui.IsIconic(hwnd):
@@ -829,7 +847,7 @@ def plan_close_app(target: str) -> dict:
         matches = [
             w for w in windows
             if any(
-                tok in w["title"].lower() or tok in w["process"].lower().replace(".exe", "")
+                _compact_match(tok, w["title"], w["process"])
                 for tok in tokens
             )
         ]
@@ -1096,6 +1114,53 @@ def _send_ctrl_w(hwnd: int) -> tuple[bool, str]:
         return True, f"Closed active tab in `{title}`."
     except Exception as exc:
         return False, f"Could not close browser tab: {exc}"
+
+
+def find_open_browser_window(target_hwnd: int | None = None) -> dict | None:
+    """Return an open browser window dict (Chrome/Edge/Brave/Firefox), preferring target_hwnd."""
+    windows = list_open_windows()
+    if target_hwnd:
+        hit = next(
+            (w for w in windows if int(w.get("hwnd") or 0) == int(target_hwnd) and w["process"].lower() in _BROWSER_PROCESSES),
+            None,
+        )
+        if hit is not None:
+            return hit
+    return next((w for w in windows if w["process"].lower() in _BROWSER_PROCESSES), None)
+
+
+def open_new_tab_in_running_browser(
+    target_hwnd: int | None = None,
+    dry_run: bool = False,
+) -> tuple[bool, str]:
+    """Open a new tab via Ctrl+T inside an already-running browser window."""
+    browser_win = find_open_browser_window(target_hwnd=target_hwnd)
+    if browser_win is None:
+        return False, ""
+    hwnd = int(browser_win["hwnd"])
+    title = str(browser_win.get("title") or "Browser")
+    if dry_run:
+        return True, f"[Dry-run] Would open a new tab in `{title}`."
+    try:
+        _focus_hwnd_force(hwnd)
+        time.sleep(0.12)
+        INPUT_KEYBOARD = 1
+        KEYEVENTF_KEYUP = 0x0002
+        VK_CONTROL = 0x11
+        VK_T = 0x54
+        inputs = [
+            _INPUT(type=INPUT_KEYBOARD, union=_INPUT_UNION(ki=_KEYBDINPUT(VK_CONTROL, 0, 0, 0, 0))),
+            _INPUT(type=INPUT_KEYBOARD, union=_INPUT_UNION(ki=_KEYBDINPUT(VK_T, 0, 0, 0, 0))),
+            _INPUT(type=INPUT_KEYBOARD, union=_INPUT_UNION(ki=_KEYBDINPUT(VK_T, 0, KEYEVENTF_KEYUP, 0, 0))),
+            _INPUT(type=INPUT_KEYBOARD, union=_INPUT_UNION(ki=_KEYBDINPUT(VK_CONTROL, 0, KEYEVENTF_KEYUP, 0, 0))),
+        ]
+        arr = (_INPUT * len(inputs))(*inputs)
+        sent = ctypes.windll.user32.SendInput(len(inputs), arr, ctypes.sizeof(_INPUT))
+        if sent != len(inputs):
+            return False, f"SendInput sent {sent}/{len(inputs)} key events to `{title}`."
+        return True, f"Opened a new tab in `{title}`."
+    except Exception as exc:
+        return False, f"Could not open new tab in `{title}`: {exc}"
 
 
 def execute_close_browser_tab(payload: dict, dry_run: bool = False) -> str:
