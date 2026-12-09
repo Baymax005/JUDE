@@ -1434,6 +1434,78 @@ def test_demo_screenshot_bugfixes() -> None:
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def test_bayzip_compression_browse_ui_and_modes() -> None:
+    from PySide6.QtWidgets import QApplication
+
+    from app.engine import JudeEngine
+    from app.tier1 import actions as actions_mod
+    from app.ui.confirm_dialog import ConfirmationDialog
+
+    tmp = _make_temp_dir("bayzip_ui")
+    try:
+        sample_dir = tmp / "my_notes"
+        sample_dir.mkdir(parents=True, exist_ok=True)
+        (sample_dir / "note1.txt").write_text("Hello BayZip!", encoding="utf-8")
+
+        fake_bz = tmp / "bayzip.exe"
+        fake_bz.write_text("", encoding="utf-8")
+
+        engine = JudeEngine(
+            memory_db_path=tmp / "memory.db",
+            backups_dir=tmp / "backups",
+            feedback_path=tmp / "feedback.jsonl",
+        )
+
+        with patch("app.tier1.actions.find_bayzip_exe", return_value=fake_bz), patch(
+            "app.engine.find_bayzip_exe", return_value=fake_bz
+        ):
+            # 1. Pathless request ('compress a file') stages Browse + BayZip dialog
+            res_browse = engine.process("compress a file")
+            assert res_browse.tier_used == "pending" and res_browse.pending is not None, res_browse
+            assert res_browse.pending.kind == "compress"
+            assert res_browse.pending.payload.get("needs_browse") is True
+            assert "BayZip" in res_browse.reply
+
+            app = QApplication.instance() or QApplication([])
+            dlg = ConfirmationDialog(res_browse.pending)
+            assert dlg._compress_path_edit is not None and dlg._compress_engine_combo is not None
+            assert dlg._confirm_btn is not None and not dlg._confirm_btn.isEnabled()
+
+            dlg._compress_path_edit.setText(str(sample_dir))
+            app.processEvents()
+            assert dlg._confirm_btn.isEnabled()
+            assert "BayZip" in dlg._confirm_btn.text()
+            opts = dlg.compression_options()
+            assert opts == {"source_path": str(sample_dir), "engine": "bayzip_gui", "format": "bay"}, opts
+            dlg.close()
+
+            # 2. Confirm with bayzip_gui (dry_run)
+            res_browse.pending.payload["dry_run"] = True
+            gui_out = engine.confirm_pending(
+                res_browse.pending.id,
+                override_payload={"source_path": str(sample_dir), "engine": "bayzip_gui", "format": "bay"},
+            )
+            assert "BayZip GUI" in gui_out.reply, gui_out
+
+            # 3. Confirm with bayzip_quick (.bay) (dry_run)
+            res_q = engine.process(f"Compress {sample_dir} with bayzip")
+            assert res_q.pending is not None
+            res_q.pending.payload["dry_run"] = True
+            quick_out = engine.confirm_pending(
+                res_q.pending.id,
+                override_payload={"source_path": str(sample_dir), "engine": "bayzip_quick", "format": "bay"},
+            )
+            assert "BayZip quick-compress (.bay)" in quick_out.reply, quick_out
+
+            # 4. 'Open BayZip' launches BayZip directly
+            ok_bz, msg_bz = actions_mod.open_target("Open BayZip", dry_run=True)
+            assert ok_bz and "BayZip" in msg_bz, (ok_bz, msg_bz)
+
+        print("[OK] BayZip compression Browse UI, recommendations, and modes passed")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def main() -> int:
     configure_d_drive_env()
     assert_no_c_drive_leakage()
@@ -1454,6 +1526,7 @@ def main() -> int:
     test_pre_demo_polish_notepad_aliases_ps_and_speed()
     test_live_session_fixes_voice_notepad_terminal_search()
     test_demo_screenshot_bugfixes()
+    test_bayzip_compression_browse_ui_and_modes()
     print("\nALL J.U.D.E. V2 AGENT TESTS PASSED!")
     return 0
 

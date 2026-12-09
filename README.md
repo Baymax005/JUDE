@@ -11,8 +11,8 @@
 
 | Tier | Engine | Role | Latency Target |
 | :--- | :--- | :--- | :--- |
-| **Tier 1 (System 1 — Fast Reflex)** | Fine-tuned `distilbert-base-uncased` (INT8 ONNX via `onnxruntime`) + deterministic Python handlers | Classifies intent locally and executes high-confidence (`>= 0.88`) fast commands directly (`SAVE_MEMORY`, `RECALL_MEMORY`, `OPEN_TARGET`, `COMPRESS_FILES`, `SYSTEM_INFO`, instant window/terminal control) | ~6–10 ms on CPU |
-| **Tier 2 (System 2 — Tool-Calling Agent)** | Custom QLoRA fine-tuned **`J.U.D.E.-3B`** (`Qwen2.5-3B-Instruct` base, `r=16`, `Q4_K_M` GGUF, `num_ctx=4096`) in local Ollama (`keep_alive="3m"`) | Handles all 21 Windows 11 + VMware Linux tools (Word COM read/create/edit, Chrome search/profiles/tabs, live terminal typing, screenshots, local file search, UI inspection with password masking, VMware WinRT OCR & SSH), habit learning, and honest out-of-scope refusals | ~1–4 s local |
+| **Tier 1 (System 1 — Fast Reflex)** | Fine-tuned `distilbert-base-uncased` (INT8 ONNX via `onnxruntime`) + deterministic Python handlers | Classifies intent locally and executes high-confidence (`>= 0.88`) fast commands directly (`SAVE_MEMORY`, `RECALL_MEMORY`, `OPEN_TARGET`, `COMPRESS_FILES` + **BayZip** Browse UI, `SYSTEM_INFO`, instant window/terminal control, running-browser `Ctrl+T` tabs & clean search) | ~7–10 ms on CPU |
+| **Tier 2 (System 2 — Tool-Calling Agent)** | Custom QLoRA fine-tuned **`J.U.D.E.-3B`** (`Qwen2.5-3B-Instruct` base, `r=16`, `Q4_K_M` GGUF, `num_ctx=2048`) in local Ollama (`keep_alive="15m"`, Flash Attention + `q8_0` KV cache, static KV-cached system prefix) | Handles all 21 Windows 11 + VMware Linux tools (Word COM read/create/edit, **Notepad** AI drafting/live editing with memory resolution, Chrome profiles/tabs, live PowerShell & CMD typing, screenshots, local file search, UI inspection with password masking, VMware WinRT OCR & SSH), habit learning, and honest out-of-scope refusals | ~2–5 s local |
 
 ### Confidence Gate & Silent Escalation
 Tier 1 calibrated softmax probabilities drive a non-intrusive routing gate configured in [`app/config.py`](app/config.py):
@@ -97,18 +97,18 @@ All classification metrics below were measured on the held-out stratified **10% 
 | :--- | :---: | :---: | :---: | :---: |
 | **PyTorch FP32 (Colab 2-vCPU)** | `255.45 MB` | `114.56 ms` | `91.72 ms` | `229.71 ms` |
 | **ONNX INT8 (Colab 2-vCPU)** | `132.47 MB` (`-48.14%`) | `51.49 ms` | `44.05 ms` | `100.72 ms` |
-| **ONNX INT8 (Local 6-Core x86-64 CPU, `threads=4`)** | `132.47 MB` | **`6.61 ms`** | **`6.58 ms`** | **`8.81 ms`** |
+| **ONNX INT8 (Local 6-Core x86-64 CPU, `threads=6`)** | `132.47 MB` | **`7.40 ms`** | **`7.40 ms`** | **`9.73 ms`** |
 
 *Running Tier 1 on `CPUExecutionProvider` keeps the runtime free of multi-GB CUDA dependencies and leaves 100% of GPU VRAM available for Tier 2.*
 
-### 4. Tier 2 Local `jude` (1.5B) GPU vs. CPU Inference
+### 4. Tier 2 Local `J.U.D.E.-3B` (`Q4_K_M`, `num_ctx=2048`) GPU vs. CPU Inference
 
 | Execution Mode | VRAM Used | Generation Speed | Generation Latency | Total Latency |
 | :--- | :---: | :---: | :---: | :---: |
-| **Local 6-Core x86-64 CPU (`num_gpu=0`)** | `0.0 / 1118.8 MB` | `19.23 tok/s` | `1153.4 ms` | `1239.6 ms` |
-| **Local 4 GB VRAM CUDA GPU (`num_gpu=99`)** | `1115.2 / 1115.2 MB` | **`24.11 tok/s`** (`1.25x`) | **`912.4 ms`** | **`970.0 ms`** |
+| **Local 6-Core x86-64 CPU (`num_gpu=0`)** | `0.0 / 1993.9 MB` | `10.02 tok/s` | `2810.6 ms` | `2949.1 ms` |
+| **Local 4 GB VRAM CUDA GPU (`num_gpu=99`)** | `1989.3 / 1989.3 MB` | **`12.61 tok/s`** (`1.26x`) | **`1982.0 ms`** | **`2078.4 ms`** |
 
-*Tier 1 (`6.61 ms` mean) resolves deterministic commands ~147× faster than waking Tier 2 (`970.0 ms` total on GPU).*
+*`J.U.D.E.-3B` fits 100% inside 4 GB VRAM (`1989.3 / 1989.3 MB`) at `num_ctx=2048` with zero CPU spillover, while Tier 1 (`7.40 ms` mean) resolves deterministic commands **~281× faster** than waking Tier 2 (`2078.4 ms` total on GPU). Keeping the system prompt static for Ollama KV-cache reuse, running concurrent web fetches, and bypassing tool schemas on pure `GENERAL_CHAT` keep live interactive responses snappy.*
 
 ### 5. Tier 2 QLoRA Fine-Tuning Benchmark (`n = 90` Held-Out Tool-Calling Eval)
 
@@ -154,17 +154,25 @@ All classification metrics below were measured on the held-out stratified **10% 
 # Verify full environment, imports, and local Ollama 'jude' model
 .\run_jude.ps1 .\verify_env.py
 
-# Run Phase 2 automated test suite
+# Run Phase 2 automated test suite (6/6 blocks)
 .\run_jude.ps1 .\tests\test_phase2.py
+
+# Run V2 Agent end-to-end test suite (18/18 blocks)
+.\run_jude.ps1 .\tests\test_v2_agent.py
+
+# Run local CPU + GPU/CPU Ollama hardware benchmark
+.\run_jude.ps1 .\tests\benchmark_local.py
 ```
 
 ---
 
-## Floating J.U.D.E. Desktop Widget & Safety Controls
+## Floating J.U.D.E. Desktop Widget, BayZip Integration & Safety Controls
 
 - **Pure PySide6 `QPainter` Avatar & Screen-Scan Overlay (`0 MB` external images):** Renders a HiDPI glossy porcelain-white capsule head (`●—●`) with periodic eye blinking, smooth floating bob, color-coded status ring (`IDLE` cyan, `Listening` teal, `Tier 1` emerald, `Tier 2` violet rotating arc, `Confirm` amber, `Speaking` sky-blue, `Error` red), and a click-through animated cyan-violet scan glow border highlighting inspected screen viewports or screenshots.
-- **Hands-Free Wake-Word Voice & Offline Neural TTS:** Local `faster-whisper` (`small.en` INT8) listens on-device in **Wake-Word Mode** (`Wake: Jude` with a 12s follow-up window to ignore ambient conversation) and echo suppression while J.U.D.E. speaks via **100% offline Piper ONNX neural TTS** (with Win32 SAPI5 fallback). Click J.U.D.E. to expand/collapse the 2-row chat HUD, drag to reposition anywhere on screen, or manage memories & learned habits in the 2-tab **Memory Manager**.
-- **Safety-by-Design Confirmation Gate:** File compression (`COMPRESS_FILES`), Word document creation/edits (with editable preview + `.undo.txt` snapshots saved to `backups/`), closing windows or specific browser tabs (`CLOSE_APP` / `CLOSE_TAB`), editable Windows CMD / live terminal commands (`RUN_WIN_CMD`), and `sudo`/modifying VMware Linux SSH commands pause for explicit confirmation before executing.
+- **Hands-Free Voice & Offline Neural TTS:** Local `faster-whisper` (`small.en` INT8) listens on-device (defaulting to **`Listen: All`**, with a one-click **`Wake: Jude`** toggle and 12s follow-up window), filters OLE/silence noise hallucinations, and suppresses mic echo while J.U.D.E. speaks via **100% offline Piper ONNX neural TTS** (with Win32 SAPI5 fallback). Click J.U.D.E. to expand/collapse the 2-row chat HUD, drag to reposition anywhere on screen, or manage memories & learned habits in the 2-tab **Memory Manager**.
+- **Interactive Browse + BayZip Compression UI:** Asking J.U.D.E. to compress any file or folder (even without naming a path) opens an enhanced confirmation modal with **Browse File... / Browse Folder...** pickers, live size calculation, and first-class integration with **BayZip** (launching BayZip GUI `--gui-compress` or headless `--quick-compress` in `.bay`, `.zip`, `.7z`, or `.bayg`), actively encouraging BayZip over built-in Windows ZIP.
+- **Active-Window Notepad, Word, Terminal & Browser Controls:** Drafts, inserts saved SQLite memory facts, and live-edits open **Notepad** windows (with `.undo.txt` snapshots) alongside **Word** COM editing; translates directory navigation cleanly between **PowerShell** (`Set-Location -LiteralPath`) and **CMD** (`cd /d`); opens new tabs directly inside running browsers via `Ctrl+T`; and enforces honest refusals for unsupported actions (e.g., automated WhatsApp messaging).
+- **Safety-by-Design Confirmation Gate:** File compression (`COMPRESS_FILES`), Word/Notepad creation and edits (with editable preview + `.undo.txt` snapshots saved to `backups/`), closing windows or specific browser tabs (`CLOSE_APP` / `CLOSE_TAB`), editable Windows CMD / live terminal commands (`RUN_WIN_CMD`), and `sudo`/modifying VMware Linux SSH commands pause for explicit confirmation before executing.
 
 ---
 

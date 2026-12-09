@@ -22,10 +22,12 @@ from app.config import (
 from app.router.intent_router import IntentRouter, RouteResult
 from app.tier1.actions import (
     control_window,
+    execute_bayzip_compression,
     execute_close_app,
     execute_close_browser_tab,
     execute_compression,
     execute_windows_command,
+    find_bayzip_exe,
     find_open_browser_window,
     find_open_terminal_window,
     get_system_info,
@@ -39,6 +41,7 @@ from app.tier1.actions import (
     plan_close_browser_tab,
     plan_close_hwnd,
     plan_compression,
+    plan_compression_for_path,
     plan_windows_command,
     take_screenshot,
 )
@@ -474,6 +477,10 @@ _AGENT_BYPASS_RE = re.compile(
 )
 
 
+_COMPRESS_INTENT_RE = re.compile(
+    r"\b(?:compress|zip(?:\s+up)?|archive|bayzip)\b",
+    flags=re.IGNORECASE,
+)
 _SCREEN_QUERY_RE = re.compile(
     r"\b(?:what(?:'s|\s+is)\s+(?:currently\s+)?on\s+my\s+screen|"
     r"(?:read|explain|describe|look\s+at)\s+(?:what(?:'s|\s+is)\s+(?:currently\s+)?on\s+|the\s+text\s+on\s+|my\s+)screen)\b",
@@ -559,6 +566,12 @@ def _match_deterministic_guard(
         and open_target(stripped or cleaned, dry_run=True)[0]
     ):
         return ("OPEN_TARGET", "tier1")
+    if _COMPRESS_INTENT_RE.search(low) and not re.match(
+        r"^(?:please\s+|can\s+you\s+)?(?:open|launch|start|close|search|find|locate)\s+(?:the\s+)?bayzip\b",
+        low_stripped,
+        flags=re.IGNORECASE,
+    ):
+        return ("COMPRESS_FILES", "tier2")
     if _WORD_EDIT_RE.search(low) and not re.search(r"\b(?:create|new|make)\b", low):
         return ("EDIT_DOCUMENT", "tier2")
     if _AGENT_BYPASS_RE.search(low):
@@ -1076,7 +1089,8 @@ class JudeEngine:
         # File compression ALWAYS requires explicit user confirmation (trigger from >=0.55)
         if route.intent == "COMPRESS_FILES" and route.confidence >= TIER1_CONFIRM_THRESHOLD:
             plan = plan_compression(cleaned)
-            if not plan["ok"]:
+            bayzip_path = str(find_bayzip_exe() or "")
+            if not plan["ok"] and "Refusing to compress an entire drive" in plan["error"]:
                 total_ms = (time.perf_counter() - t_start) * 1000.0
                 return EngineResponse(
                     reply=plan["error"],
@@ -1091,32 +1105,66 @@ class JudeEngine:
                 )
 
             pid = uuid.uuid4().hex[:10]
+            if not plan["ok"]:
+                pending = PendingConfirmation(
+                    id=pid,
+                    kind="compress",
+                    title="Compress with BayZip",
+                    summary="Browse a file or folder below to compress with BayZip (recommended over built-in Windows ZIP).",
+                    intent=route.intent,
+                    confidence=route.confidence,
+                    target_path="",
+                    backup_note="Original source files remain untouched.",
+                    payload={
+                        "needs_browse": True,
+                        "source_path": "",
+                        "archive_path": "",
+                        "bayzip_exe": bayzip_path,
+                        "original_text": cleaned,
+                        "router_ms": route.latency_ms,
+                    },
+                )
+                self._pending[pid] = pending
+                total_ms = (time.perf_counter() - t_start) * 1000.0
+                return EngineResponse(
+                    reply="Choose the file or folder to compress — I recommend using BayZip instead of built-in Windows ZIP.",
+                    spoken_summary="Please browse the file or folder to compress. I recommend using BayZip.",
+                    intent=route.intent,
+                    tier_used="pending",
+                    confidence=route.confidence,
+                    gate_action="confirm",
+                    router_ms=route.latency_ms,
+                    total_ms=total_ms,
+                    badge_text="BayZip · Browse",
+                    pending=pending,
+                )
+
             pending = PendingConfirmation(
                 id=pid,
                 kind="compress",
-                title="Confirm Zip Archive Creation",
+                title="Compress with BayZip",
                 summary=(
-                    f"Compress {plan['file_count']} file(s) ({plan['total_mb']:.2f} MB) "
-                    f"into a zip archive?"
+                    f"Compress {plan['file_count']} file(s) ({plan['total_mb']:.2f} MB) — "
+                    "BayZip is recommended over built-in Windows ZIP!"
                 ),
                 intent=route.intent,
                 confidence=route.confidence,
                 target_path=plan["archive_path"],
                 backup_note="Original source files remain untouched.",
-                payload={**plan, "original_text": cleaned, "router_ms": route.latency_ms},
+                payload={**plan, "bayzip_exe": bayzip_path, "original_text": cleaned, "router_ms": route.latency_ms},
             )
             self._pending[pid] = pending
             total_ms = (time.perf_counter() - t_start) * 1000.0
             return EngineResponse(
-                reply=f"Ready to create `{plan['archive_path']}`. Confirm to proceed.",
-                spoken_summary="Please confirm before I create the zip archive.",
+                reply=f"Ready to compress `{Path(plan['source_path']).name}` — I recommend using BayZip. Confirm to proceed.",
+                spoken_summary="Please confirm to compress. I recommend using BayZip.",
                 intent=route.intent,
                 tier_used="pending",
                 confidence=route.confidence,
                 gate_action="confirm",
                 router_ms=route.latency_ms,
                 total_ms=total_ms,
-                badge_text=f"Tier 1 · Confirm ({route.confidence:.0%})",
+                badge_text=f"BayZip · Confirm ({route.confidence:.0%})",
                 pending=pending,
             )
 
@@ -1324,7 +1372,10 @@ class JudeEngine:
         )
 
     def confirm_pending(
-        self, pending_id: str, edited_after_text: str | None = None
+        self,
+        pending_id: str,
+        edited_after_text: str | None = None,
+        override_payload: dict | None = None,
     ) -> EngineResponse:
         """Execute a staged confirmation action."""
         t_start = time.perf_counter()
@@ -1344,11 +1395,70 @@ class JudeEngine:
 
         router_ms = float(pending.payload.get("router_ms", 0.0))
         if pending.kind == "compress":
-            reply = execute_compression(
-                Path(pending.payload["source_path"]),
-                Path(pending.payload["archive_path"]),
-            )
-            log_activity("compress", Path(pending.payload["archive_path"]).name, "", db_path=self.memory_db_path)
+            opts = override_payload or {}
+            selected_src = str(opts.get("source_path") or pending.payload.get("source_path") or "").strip()
+            engine_choice = str(opts.get("engine") or "").strip()
+            fmt = str(opts.get("format") or "bay").strip()
+            dry_run = bool(pending.payload.get("dry_run", False))
+
+            if not selected_src:
+                total_ms = (time.perf_counter() - t_start) * 1000.0
+                return EngineResponse(
+                    reply="No file or folder was selected for compression.",
+                    spoken_summary="No file or folder was selected.",
+                    intent=pending.intent,
+                    tier_used="tier1",
+                    confidence=pending.confidence,
+                    gate_action="direct",
+                    router_ms=router_ms,
+                    total_ms=total_ms,
+                    badge_text="Compress · Cancelled",
+                )
+
+            if engine_choice in {"bayzip_gui", "bayzip_quick"}:
+                reply = execute_bayzip_compression(
+                    Path(selected_src),
+                    mode=engine_choice,
+                    fmt=fmt,
+                    dry_run=dry_run,
+                )
+                log_activity("bayzip_compress", Path(selected_src).name, f"{engine_choice}:{fmt}", db_path=self.memory_db_path)
+                total_ms = (time.perf_counter() - t_start) * 1000.0
+                return EngineResponse(
+                    reply=reply,
+                    spoken_summary=_spoken_excerpt(reply),
+                    intent=pending.intent,
+                    tier_used="tier1",
+                    confidence=pending.confidence,
+                    gate_action="direct",
+                    router_ms=router_ms,
+                    total_ms=total_ms,
+                    badge_text=f"BayZip · {total_ms:.0f} ms",
+                )
+
+            archive_raw = str(pending.payload.get("archive_path") or "").strip()
+            if not archive_raw or str(pending.payload.get("source_path") or "") != selected_src:
+                re_plan = plan_compression_for_path(Path(selected_src))
+                if not re_plan.get("ok"):
+                    err = str(re_plan.get("error") or "Invalid path selected.")
+                    total_ms = (time.perf_counter() - t_start) * 1000.0
+                    return EngineResponse(
+                        reply=err,
+                        spoken_summary=_spoken_excerpt(err),
+                        intent=pending.intent,
+                        tier_used="tier1",
+                        confidence=pending.confidence,
+                        gate_action="direct",
+                        router_ms=router_ms,
+                        total_ms=total_ms,
+                        badge_text="Compress · Error",
+                    )
+                archive_raw = str(re_plan["archive_path"])
+
+            reply = execute_compression(Path(selected_src), Path(archive_raw))
+            if engine_choice == "windows_zip":
+                reply += " (Tip: Try BayZip next time for faster `.bay` / `.7z` / `.zip` compression!)"
+            log_activity("compress", Path(archive_raw).name, "", db_path=self.memory_db_path)
             total_ms = (time.perf_counter() - t_start) * 1000.0
             return EngineResponse(
                 reply=reply,

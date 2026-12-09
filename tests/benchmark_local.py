@@ -14,6 +14,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from app.config import (
     OLLAMA_BASE_URL,
     OLLAMA_MODEL,
+    OLLAMA_NUM_CTX,
     ROOT_DIR,
     assert_no_c_drive_leakage,
     configure_d_drive_env,
@@ -165,6 +166,7 @@ def _ollama_chat(num_gpu: int) -> dict:
             "keep_alive": "2m",
             "options": {
                 "num_gpu": num_gpu,
+                "num_ctx": OLLAMA_NUM_CTX,
                 "temperature": 0.0,
                 "num_predict": 64,
             },
@@ -228,7 +230,7 @@ def _run_ollama_mode(label: str, num_gpu: int) -> dict:
 
 
 def benchmark_tier2_ollama() -> dict:
-    """Benchmark local Ollama 'jude' 1.5B on GPU vs. CPU."""
+    """Benchmark local Ollama 'jude' (J.U.D.E.-3B Q4_K_M) on GPU vs. CPU."""
     print("\n" + "=" * 68)
     print(f"  PART B: Tier 2 Local Ollama ({OLLAMA_MODEL}) GPU vs. CPU Benchmark")
     print("=" * 68)

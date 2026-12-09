@@ -590,9 +590,14 @@ class JudeFloatingWindow(QWidget):
             accepted = dialog.exec() == ConfirmationDialog.DialogCode.Accepted
             if accepted:
                 edited = dialog.edited_after_text()
+                comp_opts = dialog.compression_options()
                 self.avatar.set_state(AvatarState.THINKING_TIER2)
                 self._set_busy(True)
-                self._run_async(lambda pid=resp.pending.id, ed=edited: self.engine.confirm_pending(pid, ed))
+                self._run_async(
+                    lambda pid=resp.pending.id, ed=edited, opts=comp_opts: self.engine.confirm_pending(
+                        pid, ed, override_payload=opts
+                    )
+                )
                 return
 
             escalate = dialog.escalate_requested

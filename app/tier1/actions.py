@@ -258,6 +258,35 @@ def _default_start_menu_roots() -> list[Path]:
     return roots
 
 
+def find_bayzip_exe() -> Path | None:
+    """Locate the user's BayZip archiver executable across PATH, LocalAppData, Program Files, and D:\\Bayzip."""
+    on_path = shutil.which("bayzip") or shutil.which("bayzip.exe")
+    if on_path:
+        p = Path(on_path)
+        try:
+            if p.exists():
+                return p
+        except OSError:
+            pass
+    local_app = Path(os.environ.get("LOCALAPPDATA", ""))
+    cands: list[Path] = []
+    if str(local_app):
+        cands.append(local_app / "Bayzip" / "bayzip.exe")
+    cands.extend(
+        [
+            Path(r"C:\Program Files\Bayzip\bayzip.exe"),
+            Path(r"D:\Bayzip\src-tauri\target\release\bayzip.exe"),
+        ]
+    )
+    for cand in cands:
+        try:
+            if cand.exists():
+                return cand
+        except OSError:
+            continue
+    return None
+
+
 def _find_start_menu_shortcut(
     query: str,
     search_roots: list[Path] | None = None,
@@ -540,6 +569,13 @@ def open_target(text: str, dry_run: bool = False) -> tuple[bool, str]:
             return True, f"Opened {display_name}."
 
     # 4. Desktop applications BEFORE folder aliases
+    if re.search(r"\bbayzip\b", low):
+        bz_exe = find_bayzip_exe()
+        if bz_exe is not None:
+            if not dry_run:
+                subprocess.Popen([str(bz_exe)], shell=False)
+            return True, "Launched BayZip."
+
     for keywords, target_cmd, display_name in _APP_TARGETS:
         if any(re.search(rf"\b{re.escape(kw)}\b", low) for kw in keywords):
             if not dry_run:
@@ -842,6 +878,7 @@ def plan_close_app(target: str) -> dict:
             "settings": ("systemsettings", "settings"),
             "task manager": ("taskmgr", "task manager"),
             "vmware": ("vmware",),
+            "bayzip": ("bayzip",),
         }
         tokens = aliases.get(q, (q,))
         matches = [
@@ -1301,27 +1338,17 @@ def navigate_files(
 _SKIP_ZIP_DIRS = {"venv", ".git", "__pycache__", "node_modules"}
 
 
-def plan_compression(text: str) -> dict:
-    """Plan a zip compression job without writing any files yet."""
-    source = _extract_path_candidate(text)
-    if source is None:
-        return {
-            "ok": False,
-            "error": "Please specify an existing folder or file path to compress (e.g., `Compress Downloads\\Notes`).",
-        }
-
+def plan_compression_for_path(source: Path, archive_name: str = "") -> dict:
+    """Validate an existing file/folder and compute its compression stats without writing files."""
+    if not source.exists():
+        return {"ok": False, "error": f"Path not found: `{source}`."}
     resolved = source.resolve()
     # Refuse bare drive roots like C:\ or D:\
     if len(resolved.parts) <= 1:
         return {"ok": False, "error": f"Refusing to compress an entire drive root ({resolved})."}
 
-    # Check for custom output zip name in text
-    out_match = re.search(r"\b([A-Za-z0-9_.-]+\.zip)\b", text, flags=re.I)
-    if out_match:
-        archive_name = out_match.group(1)
-    else:
-        archive_name = f"{resolved.stem or resolved.name}.zip"
-    archive_path = resolved.parent / archive_name
+    out_name = archive_name.strip() or f"{resolved.stem or resolved.name}.zip"
+    archive_path = resolved.parent / out_name
 
     file_count = 0
     total_bytes = 0
@@ -1345,7 +1372,75 @@ def plan_compression(text: str) -> dict:
         "archive_path": str(archive_path),
         "file_count": file_count,
         "total_mb": round(total_bytes / (1024 * 1024), 2),
+        "bayzip_exe": str(find_bayzip_exe() or ""),
     }
+
+
+def plan_compression(text: str) -> dict:
+    """Plan a zip/BayZip compression job without writing any files yet."""
+    source = _extract_path_candidate(text)
+    if source is None:
+        return {
+            "ok": False,
+            "error": "Please specify an existing folder or file path to compress (e.g., `Compress Downloads\\Notes`).",
+        }
+
+    out_match = re.search(r"\b([A-Za-z0-9_.-]+\.(?:zip|bay|7z|bayg|tar))\b", text, flags=re.I)
+    archive_name = out_match.group(1) if out_match else ""
+    return plan_compression_for_path(source, archive_name=archive_name)
+
+
+def execute_bayzip_compression(
+    source_path: Path,
+    mode: str = "bayzip_gui",
+    fmt: str = "bay",
+    dry_run: bool = False,
+) -> str:
+    """Compress a file or folder using the user's BayZip Rust archiver (GUI or headless quick-compress)."""
+    bayzip_exe = find_bayzip_exe()
+    if bayzip_exe is None:
+        return (
+            "BayZip executable was not found on this PC. "
+            "Install BayZip or select Windows Built-in ZIP in the dialog."
+        )
+
+    src = Path(source_path)
+    if not src.exists():
+        return f"Source path not found: `{src}`."
+    src = src.resolve()
+    if len(src.parts) <= 1:
+        return f"Refusing to compress an entire drive root ({src})."
+
+    if mode == "bayzip_gui":
+        if dry_run:
+            return f"[Dry-run] Would launch BayZip GUI to compress `{src}`."
+        subprocess.Popen([str(bayzip_exe), "--gui-compress", "--", str(src)], shell=False)
+        return f"Opened `{src.name}` in **BayZip** for fast compression!"
+
+    clean_fmt = (fmt or "bay").strip().lstrip(".").lower()
+    if clean_fmt not in {"bay", "zip", "7z", "bayg", "tar"}:
+        clean_fmt = "bay"
+    if dry_run:
+        return f"[Dry-run] Would run BayZip quick-compress (.{clean_fmt}) on `{src}`."
+
+    creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    proc = subprocess.run(
+        [str(bayzip_exe), "--quick-compress", clean_fmt, "--", str(src)],
+        capture_output=True,
+        text=True,
+        timeout=180,
+        creationflags=creation_flags,
+        encoding="utf-8",
+        errors="replace",
+    )
+    if proc.returncode != 0:
+        err = (proc.stderr or proc.stdout or "").strip()
+        return f"BayZip compression failed (exit {proc.returncode}): {err or 'unknown error'}"
+    expected_out = src.parent / f"{src.name}.{clean_fmt}"
+    if expected_out.exists():
+        size_mb = expected_out.stat().st_size / (1024 * 1024)
+        return f"Compressed `{src.name}` with **BayZip** into `{expected_out}` ({size_mb:.2f} MB)."
+    return f"Compressed `{src.name}` as `.{clean_fmt}` using **BayZip**."
 
 
 def execute_compression(source_path: Path, archive_path: Path) -> str:
